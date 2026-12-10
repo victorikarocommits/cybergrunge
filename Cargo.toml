@@ -1,0 +1,20 @@
+[package]
+name = "cybergrunge"
+version = "1.0.0"
+edition = "2021"
+description = "cybergrunge — clone do MS Paint do Windows XP em Rust (egui/eframe), modo cyber grunge"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", features = ["default"] }
+egui = "0.32"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "tga", "qoi", "pnm", "dds"] }
+rfd = "0.15"
+arboard = "3"
+ab_glyph = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_DataExchange", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Com_Urlmon", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[profile.release]
+opt-level = 3
