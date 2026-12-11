@@ -23,10 +23,11 @@ pub(crate) enum ShortcutAction {
     Invert,
     Desaturate,
     DeleteLayer,
+    SmartGuides,
 }
 
 impl ShortcutAction {
-    pub(crate) fn all() -> [ShortcutAction; 15] {
+    pub(crate) fn all() -> [ShortcutAction; 16] {
         [
             ShortcutAction::Undo,
             ShortcutAction::Redo,
@@ -43,6 +44,7 @@ impl ShortcutAction {
             ShortcutAction::Invert,
             ShortcutAction::Desaturate,
             ShortcutAction::DeleteLayer,
+            ShortcutAction::SmartGuides,
         ]
     }
 
@@ -63,6 +65,7 @@ impl ShortcutAction {
             ShortcutAction::Invert => "invert",
             ShortcutAction::Desaturate => "desaturate",
             ShortcutAction::DeleteLayer => "delete_layer",
+            ShortcutAction::SmartGuides => "smart_guides",
         }
     }
 
@@ -83,6 +86,7 @@ impl ShortcutAction {
             ShortcutAction::Invert => "Inverter cores",
             ShortcutAction::Desaturate => "Dessaturar",
             ShortcutAction::DeleteLayer => "Excluir camada ativa",
+            ShortcutAction::SmartGuides => "Guias inteligentes",
         }
     }
 
@@ -104,6 +108,7 @@ impl ShortcutAction {
             ShortcutAction::Invert => Binding::ctrl("I"),
             ShortcutAction::Desaturate => Binding::ctrl_shift("U"),
             ShortcutAction::DeleteLayer => Binding::plain("Delete"),
+            ShortcutAction::SmartGuides => Binding::ctrl("Semicolon"),
         }
     }
 }
@@ -412,6 +417,7 @@ mod tests {
         assert_eq!(map.get(ShortcutAction::Save).display(), "Ctrl+S");
         assert_eq!(map.get(ShortcutAction::Desaturate).display(), "Ctrl+Shift+U");
         assert_eq!(map.get(ShortcutAction::DeleteLayer).display(), "Delete");
+        assert_eq!(map.get(ShortcutAction::SmartGuides).display(), "Ctrl+Semicolon");
     }
 
     #[test]

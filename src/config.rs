@@ -26,6 +26,10 @@ pub(crate) struct AppConfig {
     // Painéis flutuantes (janelas do egui) em vez de fixos na lateral.
     pub(crate) layers_floating: bool,
     pub(crate) toolbar_floating: bool,
+    // Guias inteligentes com snap (v12): ligadas por padrão.
+    pub(crate) smart_guides: bool,
+    // Painel Alinhamento (v12) aberto.
+    pub(crate) align_panel_open: bool,
 }
 
 impl Default for AppConfig {
@@ -41,6 +45,8 @@ impl Default for AppConfig {
             show_layers_panel: true,
             layers_floating: false,
             toolbar_floating: false,
+            smart_guides: true,
+            align_panel_open: false,
         }
     }
 }
@@ -81,7 +87,7 @@ impl AppConfig {
 
     pub(crate) fn to_json(&self) -> String {
         format!(
-            "{{\"theme\":\"{}\",\"shortcuts\":{},\"toolbar_width\":{},\"layers_width\":{},\"options_height\":{},\"show_toolbar\":{},\"show_options_bar\":{},\"show_layers_panel\":{},\"layers_floating\":{},\"toolbar_floating\":{}}}",
+            "{{\"theme\":\"{}\",\"shortcuts\":{},\"toolbar_width\":{},\"layers_width\":{},\"options_height\":{},\"show_toolbar\":{},\"show_options_bar\":{},\"show_layers_panel\":{},\"layers_floating\":{},\"toolbar_floating\":{},\"smart_guides\":{},\"align_panel_open\":{}}}",
             self.theme.id(),
             self.shortcuts.to_json(),
             self.toolbar_width as i32,
@@ -92,6 +98,8 @@ impl AppConfig {
             self.show_layers_panel,
             self.layers_floating,
             self.toolbar_floating,
+            self.smart_guides,
+            self.align_panel_open,
         )
     }
 
@@ -125,6 +133,12 @@ impl AppConfig {
         if let Some(b) = json_bool(text, "toolbar_floating") {
             cfg.toolbar_floating = b;
         }
+        if let Some(b) = json_bool(text, "smart_guides") {
+            cfg.smart_guides = b;
+        }
+        if let Some(b) = json_bool(text, "align_panel_open") {
+            cfg.align_panel_open = b;
+        }
         cfg
     }
 }
@@ -146,12 +160,12 @@ fn json_number(text: &str, key: &str) -> Option<f32> {
 }
 
 fn json_bool(text: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{}\":", key);
-    let pos = text.find(&needle)?;
-    let rest = &text[pos + needle.len()..];
-    if rest.starts_with("true") {
+    // Casa o literal booleano junto com a chave: procurar só
+    // `"chave":` casaria primeiro com o atalho "smart_guides"
+    // dentro do objeto de shortcuts ("smart_guides":"Ctrl+;").
+    if text.contains(&format!("\"{}\":true", key)) {
         Some(true)
-    } else if rest.starts_with("false") {
+    } else if text.contains(&format!("\"{}\":false", key)) {
         Some(false)
     } else {
         None
@@ -171,6 +185,8 @@ mod tests {
         cfg.options_height = 48.0;
         cfg.layers_floating = true;
         cfg.show_options_bar = false;
+        cfg.smart_guides = false;
+        cfg.align_panel_open = true;
         cfg.shortcuts
             .set(crate::shortcuts::ShortcutAction::Undo, crate::shortcuts::Binding::ctrl_shift("Z"));
         let back = AppConfig::from_json(&cfg.to_json());
@@ -180,6 +196,8 @@ mod tests {
         assert_eq!(back.options_height, 48.0);
         assert!(back.layers_floating);
         assert!(!back.show_options_bar);
+        assert!(!back.smart_guides);
+        assert!(back.align_panel_open);
         assert_eq!(
             back.shortcuts
                 .get(crate::shortcuts::ShortcutAction::Undo)

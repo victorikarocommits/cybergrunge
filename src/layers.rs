@@ -1,6 +1,7 @@
 // Camadas: struct Layer + LayerKind (filtro Tipo do painel).
 
 use crate::blend::BlendMode;
+use crate::text::TextData;
 use image::{Rgba, RgbaImage};
 
 #[derive(Clone)]
@@ -20,6 +21,11 @@ pub(crate) struct Layer {
     pub(crate) offset: (i32, i32),
     /// Camada trancada: não aceita desenho nem deslocamento.
     pub(crate) locked: bool,
+    /// Dados do texto, quando a camada é uma camada de texto viva
+    /// (v12): enquanto for Some, o texto é editável e a imagem é
+    /// renderizada a partir destes dados. None = camada normal ou
+    /// texto já rasterizado (imagem fixa).
+    pub(crate) text: Option<TextData>,
 }
 
 impl Layer {
@@ -38,6 +44,7 @@ impl Layer {
             blend: BlendMode::Normal,
             offset: (0, 0),
             locked: false,
+            text: None,
         }
     }
     /// Tipo da camada p/ o filtro "Tipo" do painel (como no Photoshop):

@@ -46,6 +46,31 @@ Photoshop, Glitch Lab e dithering.
 - **Bug corrigido:** o dithering "Ruído aleatório" devolvia a imagem
   toda branca (o hash de ruído estourava em 64 bits).
 
+## Novidades da v12
+
+- **Guias inteligentes com snap (softlock), igual ao Photoshop/Illustrator:** ao arrastar uma camada com a ferramenta Mover, ou ao mover/redimensionar na transformação livre (Ctrl+T), linhas-guia magenta aparecem na tela e a posição trava (snap) quando a borda ou o centro da camada chega perto do centro do canvas, das bordas/cantos do canvas ou das bordas/centros das outras camadas visíveis. O snap só acontece a até 8 px de tela do alvo (constante `SNAP_THRESHOLD_SCREEN`); fora disso, arrasta livre. Na transformação livre, só a borda que a alça move participa do snap (com Shift, manter proporção, o snap é ignorado). Liga/desliga em **Exibir > Guias inteligentes** (atalho **Ctrl+;**, customizável em Editar > Atalhos), e a preferência fica salva em `cybergrunge-config.json`.
+- **Fontes do sistema + texto editável + alinhamento de texto:** o seletor de fonte do diálogo de texto agora lista as fontes instaladas no sistema (Windows: `C:\Windows\Fonts`; Linux: `/usr/share/fonts`, `~/.fonts`, `~/.local/share/fonts`), com o nome real lido da tabela `name` do arquivo (sem o limite de 40 fontes da v8 — só guardamos nome + caminho, até 200 fontes), a prévia do nome da fonte renderizada na própria fonte e a fonte escolhida de fato usada na renderização. Aplicar o texto cria uma **camada de texto viva**: duplo clique na camada (ou **Camadas > Editar texto da camada**, ou o botão ✎ no painel) reabre o diálogo com texto, fonte, tamanho, estilo, cor e alinhamento, e permite mudar tudo sem perder qualidade. O texto só vira imagem fixa quando você escolhe **Rasterizar camada de texto**. O diálogo tem alinhamento **Esquerda / Centro / Direita / Justificado** dentro da caixa de texto, com prévia ao vivo, e aceita várias linhas. O texto editável sobrevive a salvar/restaurar versões (`.cgr` guarda os dados no fim do arquivo; arquivos v10/v11 continuam abrindo). Limite honesto: transformar uma camada de texto (Ctrl+T) rasteriza o texto ao confirmar — escalar/distorcer pixels não dá p/ representar com tamanho de fonte — e o app avisa isso ao iniciar a transformação (Esc cancela e mantém o texto editável).
+- **Painel Alinhamento (Janela > Alinhamento), estilo Photoshop:** com a camada ativa ou várias camadas selecionadas (Ctrl+clique no painel de camadas), botões para alinhar à esquerda, ao centro horizontal, à direita, ao topo, ao centro vertical e embaixo — em relação à **Tela** ou à **Seleção** (seletor "Alinhar a:") — e botões de distribuir com espaçamento igual (horizontal/vertical) quando há 3+ camadas.
+- **Dois temas novos (6 no total):** **Vaporwave** (fundo escuro arroxeado, rosa `#FF71CE` e ciano `#01CDFE`) e **Matrix** (fundo quase preto, verde terminal `#00FF41`). Em **Exibir > Tema**, aplicados na UI inteira e salvos na config, igual aos outros.
+- **Glitch Lab reorganizado:** agora em ordem lógica — **1 · Dithering e paleta** (primeiro, com prévia ao vivo da miniatura ditherizada e o botão "Aplicar dithering" bem visível), **2 · Efeitos clássicos** (com os sliders de intensidade), **3 · Distorção**, **4 · Cor e canais**, **5 · Só visual** — cada efeito com descrição curta no tooltip, e no rodapé o botão **Redefinir intensidades** (volta RGB shift 8, fatias 12, ruído 25, blocos 8). Nenhum efeito foi removido nem teve o parâmetro padrão mudado.
+- **Fundo transparente:** no diálogo de Novo arquivo, a opção **Fundo transparente** cria o documento com o fundo vazio; em **Imagem > Fundo transparente** dá p/ alternar o fundo da tela atual entre transparente e branco (se o Fundo for uma cor sólida única, ela é removida; senão, apague o branco com a borracha). Onde é transparente, a tela mostra o **xadrez clássico** (só na exibição, não entra no arquivo). O flatten e o salvar preservam o canal alfa — o PNG (e outros formatos com alfa) sai com as áreas transparentes de verdade, e a borracha apaga p/ transparente em vez de pintar de branco. Abrir uma imagem com transparência (ex.: PNG) já deixa o documento transparente; abrir JPG continua opaco. Ao salvar **JPG** (que não tem alfa), o app achata com branco por baixo.
+- **Atualização automática com rebuild (sem cmd manual):** quando sai versão nova, o diálogo tem **Atualizar agora** ou **Atualizar depois**. "Atualizar agora" pergunta se quer salvar antes (se houver alterações não salvas), fecha o app e abre o **cybergrunge-updater** — uma janela menor com barra de progresso que baixa o código novo do GitHub, recompila com `cargo build --release`, faz backup do `.exe` antigo (`.exe.bak`), instala o novo e abre o app atualizado. Se falhar (sem internet, sem cargo instalado, erro de compilação), a janela mostra o erro em linguagem simples e oferece **Tentar de novo** e **Abrir o app antigo** — o `.exe` antigo nunca é apagado antes da nova versão compilar. Requer o **cargo (Rust) instalado** no computador; sem ele, o atualizador avisa e oferece abrir o app antigo. O `cybergrunge-updater.exe` tem que estar junto do `cybergrunge.exe` (ele vai no zip e no Setup). O botão **Ajuda > Verificar atualizações...** usa o mesmo fluxo.
+- **Ícone oficial do app:** o ícone do Victor (`assets/icon.ico`, 7 tamanhos PNG de 16 a 256 px) agora é o ícone do `cybergrunge.exe` no Explorer (via `build.rs` + `winres`, no build do Windows), da janela/barra de tarefas (decodificado em tempo de execução) e do Setup. Para trocar o ícone, substitua o `assets/icon.ico` e recompile (`cargo build --release`).
+- **Setup (instalador) de verdade:** `cybergrunge-setup.iss` (Inno Setup) gera o `Cybergrunge-Setup-v12.exe`, com assistente, pasta padrão `C:\Program Files\Cybergrunge`, atalhos no Menu Iniciar e na Área de Trabalho (opcional) e desinstalador (Painel de Controle). O Setup instala `cybergrunge.exe`, `cybergrunge-updater.exe`, `README.md` e o ícone — **não** instala o código-fonte. Setup = para usar; zip com `src/` = para compilar/desenvolver. Veja "Como instalar (Setup)" abaixo.
+- 81 testes no total (eram 63 na v11).
+
+## Como instalar (Setup)
+
+No Windows, o jeito mais simples é o instalador:
+
+1. Baixe e rode o `Cybergrunge-Setup-v12.exe`.
+2. Escolha a pasta (padrão `C:\Program Files\Cybergrunge`) e se quer o atalho na Área de Trabalho.
+3. Abra o cybergrunge pelo Menu Iniciar.
+
+Para desinstalar: Configurações do Windows > Aplicativos > cybergrunge > Desinstalar (ou o atalho "Desinstalar cybergrunge" no Menu Iniciar).
+
+Para **gerar o Setup.exe** você mesmo (no Windows): instale o Inno Setup 6, rode `cargo build --release` e compile o `cybergrunge-setup.iss` (botão Build > Compile, ou `iscc cybergrunge-setup.iss`). O instalador sai em `installer\Cybergrunge-Setup-v12.exe`.
+
 ## O que tem
 
 - **Interface (Photoshop clássico):** menus tradicionais no topo,
@@ -274,7 +299,7 @@ cargo build --release
 > ```
 > No Windows e no macOS não precisa de nada além do Rust.
 
-## Atualização automática (v11)
+## Atualização automática (v12)
 
 Ao abrir o `.exe`, o cybergrunge verifica duas coisas:
 
@@ -287,27 +312,50 @@ Ao abrir o `.exe`, o cybergrunge verifica duas coisas:
    (`victorikarocommits/cybergrunge`) numa thread, sem travar a
    abertura, junto com o `SHA256SUMS` (hashes dos artefatos
    publicados). Se a versão de lá for maior que a do `.exe`, aparece a
-   janela "Atualização disponível" com o botão para baixar a nova
-   versão — e o hash SHA256 esperado, para conferir o `.zip` baixado
-   com o botão "Verificar .zip baixado..." antes de trocar o `.exe`.
-   Se o `SHA256SUMS` não existir no repo, o aviso diz que não foi
-   possível verificar a integridade. Dá pra repetir a checagem em
-   **Ajuda > Verificar atualizações...**
+   janela "Atualização disponível" com **Atualizar agora** ou
+   **Atualizar depois** (só aparece de novo na próxima abertura, ou
+   em **Ajuda > Verificar atualizações...**). O hash SHA256 esperado
+   continua aparecendo, para conferir o `.zip` baixado com o botão
+   "Verificar .zip baixado...".
+
+**Atualizar agora (v12):** se houver alterações não salvas, o app
+pergunta se quer salvar antes. Depois ele fecha e abre o
+**cybergrunge-updater** (uma janela menor, com barra de progresso),
+que faz tudo sozinho:
+
+1. baixa o código-fonte mais novo do GitHub (zip da branch `main`);
+2. recompila com `cargo build --release` (sem abrir o cmd);
+3. faz backup do `.exe` antigo (`cybergrunge.exe.bak`) e instala o novo;
+4. abre o app atualizado e fecha a janela do atualizador.
+
+A barra de progresso mostra em qual passo está (baixando /
+compilando / instalando / abrindo). Se algum passo falhar, a janela
+mostra o erro em linguagem simples e oferece **Tentar de novo** e
+**Abrir o app antigo** — o `.exe` antigo é preservado como backup
+até a atualização dar certo, então você nunca fica sem app.
+
+**O que precisa ter instalado:** o **cargo (Rust)** — o atualizador
+recompila o app no seu computador. Sem ele, o atualizador avisa
+claramente ("o cargo não está instalado") e oferece abrir o app
+antigo. Não precisa de `git`: o zip é baixado por HTTP direto do
+GitHub. O `cybergrunge-updater.exe` tem que estar junto do
+`cybergrunge.exe` (ele vai no zip da versão e no Setup); se ele
+não estiver lá, o app avisa e não fecha.
 
    Para publicar uma versão nova no repo, suba juntos: `VERSION`,
    `SHA256SUMS` (com o hash do `.zip` da versão) e o código-fonte.
 
-Limite honesto: no Windows o `.exe` não consegue se substituir
-sozinho enquanto está rodando (o arquivo fica travado), então a
-atualização é aviso + download, não troca automática. E o
-`VERSION` do GitHub só é lido sem login se o repositório for
-público.
+Limite honesto: o `VERSION` do GitHub só é lido sem login se o
+repositório for público. E o hash do `SHA256SUMS` é do `.zip`
+publicado — o zip da branch `main` que o atualizador baixa muda a
+cada commit, então não dá p/ conferir o hash dele (o download é
+por HTTPS direto do github.com).
 
 **Quando mudar o código, suba a versão junto:** mude a constante
 `APP_VERSION` no `main.rs` e o número no arquivo `VERSION` na raiz
 — o teste `app_version_matches_version_file` quebra se divergirem.
 Depois gere o `SHA256SUMS` com o hash do zip da versão
-(`sha256sum cybergrunge-v11-windows.zip`).
+(`sha256sum cybergrunge-v12-windows.zip`).
 
 ## Atalhos
 

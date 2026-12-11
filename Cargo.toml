@@ -16,5 +16,17 @@ ab_glyph = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_DataExchange", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Com_Urlmon", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse"] }
 
+# Dependência de build: embute o assets/icon.ico no .exe no Windows
+# (build.rs). Compila em qualquer host; só é usada quando o alvo é Windows.
+[build-dependencies]
+winres = "0.1"
+
+# Segundo binário (v12): o atualizador separado — o app principal
+# não consegue se substituir sozinho no Windows, então fecha e lança
+# este programa, que baixa, recompila, instala e relança o app.
+[[bin]]
+name = "cybergrunge-updater"
+path = "src/bin/updater.rs"
+
 [profile.release]
 opt-level = 3

@@ -1,4 +1,5 @@
 // Temas da UI (v11): Cybergrunge, Photoshop Clássico, Affinity Escuro e Claro.
+// v12: + Vaporwave e Matrix (6 no total).
 // O tema padrão é o Photoshop Clássico, que reproduz exatamente o visual
 // atual do app (cinza #252525/#303030 com roxo #8B35C8), para nada mudar
 // para quem já usa o app.
@@ -11,15 +12,19 @@ pub(crate) enum Theme {
     PhotoshopClassic,
     AffinityDark,
     Light,
+    Vaporwave,
+    Matrix,
 }
 
 impl Theme {
-    pub(crate) fn all() -> [Theme; 4] {
+    pub(crate) fn all() -> [Theme; 6] {
         [
             Theme::Cybergrunge,
             Theme::PhotoshopClassic,
             Theme::AffinityDark,
             Theme::Light,
+            Theme::Vaporwave,
+            Theme::Matrix,
         ]
     }
 
@@ -29,6 +34,8 @@ impl Theme {
             Theme::PhotoshopClassic => "Photoshop Clássico",
             Theme::AffinityDark => "Affinity Escuro",
             Theme::Light => "Claro",
+            Theme::Vaporwave => "Vaporwave",
+            Theme::Matrix => "Matrix",
         }
     }
 
@@ -37,6 +44,8 @@ impl Theme {
             "cybergrunge" => Theme::Cybergrunge,
             "affinity" => Theme::AffinityDark,
             "light" | "claro" => Theme::Light,
+            "vaporwave" => Theme::Vaporwave,
+            "matrix" => Theme::Matrix,
             _ => Theme::PhotoshopClassic,
         }
     }
@@ -47,6 +56,8 @@ impl Theme {
             Theme::PhotoshopClassic => "photoshop",
             Theme::AffinityDark => "affinity",
             Theme::Light => "light",
+            Theme::Vaporwave => "vaporwave",
+            Theme::Matrix => "matrix",
         }
     }
 
@@ -57,6 +68,8 @@ impl Theme {
             Theme::PhotoshopClassic => Color32::from_rgb(0x38, 0x38, 0x38),
             Theme::AffinityDark => Color32::from_rgb(0x33, 0x33, 0x33),
             Theme::Light => Color32::from_rgb(0xE8, 0xE8, 0xE8),
+            Theme::Vaporwave => Color32::from_rgb(0x2A, 0x10, 0x4A),
+            Theme::Matrix => Color32::from_rgb(0x00, 0x1A, 0x00),
         }
     }
 
@@ -67,6 +80,8 @@ impl Theme {
             Theme::PhotoshopClassic => Color32::from_rgb(0x30, 0x30, 0x30),
             Theme::AffinityDark => Color32::from_rgb(0x2B, 0x2B, 0x2B),
             Theme::Light => Color32::from_rgb(0xF2, 0xF2, 0xF2),
+            Theme::Vaporwave => Color32::from_rgb(0x1E, 0x0B, 0x33),
+            Theme::Matrix => Color32::from_rgb(0x00, 0x0D, 0x00),
         }
     }
 
@@ -77,6 +92,8 @@ impl Theme {
             Theme::PhotoshopClassic => Color32::from_rgb(0x2B, 0x2B, 0x2B),
             Theme::AffinityDark => Color32::from_rgb(0x25, 0x25, 0x25),
             Theme::Light => Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            Theme::Vaporwave => Color32::from_rgb(0x18, 0x08, 0x29),
+            Theme::Matrix => Color32::from_rgb(0x00, 0x08, 0x00),
         }
     }
 
@@ -87,6 +104,8 @@ impl Theme {
             Theme::PhotoshopClassic => Color32::from_rgb(0x8B, 0x35, 0xC8),
             Theme::AffinityDark => Color32::from_rgb(0x4A, 0x90, 0xD9),
             Theme::Light => Color32::from_rgb(0x8B, 0x35, 0xC8),
+            Theme::Vaporwave => Color32::from_rgb(0xFF, 0x71, 0xCE),
+            Theme::Matrix => Color32::from_rgb(0x00, 0xFF, 0x41),
         }
     }
 
@@ -96,6 +115,8 @@ impl Theme {
             Theme::Cybergrunge => cybergrunge_visuals(),
             Theme::AffinityDark => affinity_dark_visuals(),
             Theme::Light => light_visuals(),
+            Theme::Vaporwave => vaporwave_visuals(),
+            Theme::Matrix => matrix_visuals(),
         }
     }
 }
@@ -199,13 +220,60 @@ fn light_visuals() -> egui::Visuals {
     v
 }
 
+/// Vaporwave (v12): fundo escuro arroxeado, rosa #FF71CE como
+/// destaque e ciano #01CDFE como cor secundária.
+fn vaporwave_visuals() -> egui::Visuals {
+    let mut v = photoshop_classic_visuals();
+    v.window_fill = Color32::from_rgb(0x1E, 0x0B, 0x33);
+    v.panel_fill = Color32::from_rgb(0x16, 0x08, 0x28);
+    v.extreme_bg_color = Color32::from_rgb(0x16, 0x08, 0x28);
+    v.faint_bg_color = Color32::from_rgb(0x2A, 0x10, 0x4A);
+    v.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xFF, 0x71, 0xCE));
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(0x1E, 0x0B, 0x33);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xFF, 0x71, 0xCE));
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x2A, 0x10, 0x4A);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x01, 0xCD, 0xFE));
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x3A, 0x16, 0x5E);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x01, 0xCD, 0xFE));
+    v.widgets.active.bg_fill = Color32::from_rgb(0xFF, 0x71, 0xCE);
+    v.widgets.open.bg_fill = Color32::from_rgb(0xFF, 0x71, 0xCE);
+    v.selection.bg_fill = Color32::from_rgb(0x5E, 0x2A, 0x6B);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x01, 0xCD, 0xFE));
+    v.override_text_color = Some(Color32::from_rgb(0xF5, 0xE8, 0xFF));
+    v.hyperlink_color = Color32::from_rgb(0x01, 0xCD, 0xFE);
+    v
+}
+
+/// Matrix (v12): fundo quase preto com verde terminal #00FF41.
+fn matrix_visuals() -> egui::Visuals {
+    let mut v = photoshop_classic_visuals();
+    v.window_fill = Color32::from_rgb(0x00, 0x0D, 0x00);
+    v.panel_fill = Color32::from_rgb(0x00, 0x08, 0x00);
+    v.extreme_bg_color = Color32::from_rgb(0x00, 0x08, 0x00);
+    v.faint_bg_color = Color32::from_rgb(0x00, 0x1A, 0x00);
+    v.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0xFF, 0x41));
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(0x00, 0x0D, 0x00);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x80, 0x20));
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x00, 0x1A, 0x00);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0xFF, 0x41));
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x00, 0x26, 0x00);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0xFF, 0x41));
+    v.widgets.active.bg_fill = Color32::from_rgb(0x00, 0x80, 0x20);
+    v.widgets.open.bg_fill = Color32::from_rgb(0x00, 0x80, 0x20);
+    v.selection.bg_fill = Color32::from_rgb(0x00, 0x33, 0x00);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0xFF, 0x41));
+    v.override_text_color = Some(Color32::from_rgb(0xCC, 0xFF, 0xCC));
+    v.hyperlink_color = Color32::from_rgb(0x00, 0xFF, 0x41);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn theme_ids_roundtrip() {
-        assert_eq!(Theme::all().len(), 4);
+        assert_eq!(Theme::all().len(), 6);
         for t in Theme::all() {
             assert_eq!(Theme::from_str(t.id()), t);
             assert!(!t.name().is_empty());
@@ -222,5 +290,12 @@ mod tests {
         assert_ne!(cyber.selection.bg_fill, classic.selection.bg_fill);
         let light = Theme::Light.visuals();
         assert_ne!(light.panel_fill, classic.panel_fill);
+        let vapor = Theme::Vaporwave.visuals();
+        assert_ne!(vapor.panel_fill, classic.panel_fill);
+        assert_ne!(vapor.selection.bg_fill, cyber.selection.bg_fill);
+        let matrix = Theme::Matrix.visuals();
+        assert_ne!(matrix.panel_fill, classic.panel_fill);
+        assert_eq!(Theme::Matrix.accent(), Color32::from_rgb(0x00, 0xFF, 0x41));
+        assert_eq!(Theme::Vaporwave.accent(), Color32::from_rgb(0xFF, 0x71, 0xCE));
     }
 }

@@ -22,6 +22,10 @@ pub(crate) mod clipboard;
 pub(crate) mod config;
 pub(crate) mod shortcuts;
 pub(crate) mod themes;
+pub(crate) mod smart_guides;
+pub(crate) mod text;
+pub(crate) mod fonts;
+pub(crate) mod align;
 pub(crate) mod ui;
 
 pub(crate) use blend::*;
@@ -35,6 +39,10 @@ pub(crate) use update::*;
 pub(crate) use clipboard::*;
 pub(crate) use config::*;
 pub(crate) use shortcuts::*;
+pub(crate) use smart_guides::*;
+pub(crate) use text::*;
+pub(crate) use fonts::*;
+pub(crate) use align::*;
 
 const DEFAULT_W: u32 = 800;
 const DEFAULT_H: u32 = 600;
@@ -45,10 +53,12 @@ const MAX_UNDO: usize = 30;
 // na raiz do repo quando o main.rs mudar — o teste
 // `app_version_matches_version_file` quebra se divergirem.
 // Ao abrir, o .exe compara essa versão com a do GitHub e avisa se
-// saiu versão nova. Ele NÃO consegue se substituir sozinho no
-// Windows (o arquivo fica travado enquanto roda), por isso só avisa
-// e oferece o download — a troca do .exe é manual.
-const APP_VERSION: u32 = 11;
+// saiu versão nova. O .exe não consegue se substituir sozinho no
+// Windows (o arquivo fica travado enquanto roda), então o botão
+// "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
+// baixa o código novo, recompila com cargo, troca o .exe (com
+// backup) e relança o app — sem cmd manual (v12).
+const APP_VERSION: u32 = 12;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
@@ -108,6 +118,9 @@ struct PaintApp {
     update_sha256: Option<String>,
     update_sha256_error: Option<String>,
     show_source_warning: bool,
+    /// "Salvar antes de atualizar?" (v12): aparece quando há
+    /// alterações não salvas e o usuário clica em Atualizar agora.
+    show_save_before_update: bool,
     // Estado do arrastar de camadas (reordenar no painel, feito à mão p/
     // ser preciso como no Photoshop: linha de inserção segue o mouse).
     layer_drag: Option<usize>,
@@ -140,10 +153,18 @@ struct PaintApp {
     shape_kind: ShapeKind,
     /// Pontos do Laço Poligonal (clique a clique, Esc/Enter fecha).
     poly_points: Vec<(i32, i32)>,
+    /// Guias inteligentes (v12): linhas a desenhar neste quadro (só
+    /// durante o arraste) e candidatos de snap (bordas/centros do
+    /// canvas e das outras camadas), calculados no início do arraste.
+    smart_guides: Vec<SmartGuide>,
+    snap_candidates_x: Vec<i32>,
+    snap_candidates_y: Vec<i32>,
     /// Fontes do sistema p/ a ferramenta de texto (carregadas na 1ª vez).
-    fonts: Vec<(String, Vec<u8>)>,
+    /// Só nome + caminho (v12): os bytes são lidos na hora de renderizar.
+    fonts: Vec<SystemFont>,
     fonts_loaded: bool,
-    /// Fonte do texto: "Pixel (3×5)" ou o nome do arquivo da fonte.
+    /// Fonte do texto: "Pixel (3×5)" ou o nome de exibição da fonte
+    /// do sistema (ex.: "Arial Negrito").
     text_font: String,
     show_about: bool,
     show_resize: bool,
@@ -167,6 +188,11 @@ struct PaintApp {
     new_w: i32,
     new_h: i32,
     new_bg: Color32,
+    /// "Fundo transparente" marcado no diálogo de Novo arquivo.
+    new_transparent: bool,
+    /// O documento atual tem fundo transparente (v12): o flatten
+    /// preserva o alfa e a tela mostra xadrez onde é transparente.
+    transparent_bg: bool,
     // --- Glitch Lab / Dithering ---
     show_glitch: bool,
     glitch_rgb: i32,
@@ -202,6 +228,25 @@ struct PaintApp {
     text_input: String,
     text_size: i32,
     text_mode: TextMode,
+    /// Alinhamento do texto dentro da caixa (v12).
+    text_align: TextAlign,
+    /// Índice da camada de texto sendo editada (None = texto novo).
+    editing_text_layer: Option<usize>,
+    /// Prévia do texto no diálogo (textura + chave dos parâmetros).
+    text_preview_tex: Option<TextureHandle>,
+    text_preview_key: String,
+    /// Prévia do nome da fonte selecionada, renderizado nela mesma.
+    font_preview_tex: Option<TextureHandle>,
+    font_preview_key: String,
+    // --- Alinhamento de camadas (v12) ---
+    /// Camadas selecionadas no painel (Ctrl+clique p/ várias).
+    selected_layers: Vec<usize>,
+    /// Alvo do alinhamento: Tela ou Seleção.
+    align_target: AlignTarget,
+    // --- Glitch Lab ---
+    /// Prévia do dithering (textura + chave dos parâmetros).
+    dither_preview_tex: Option<TextureHandle>,
+    dither_preview_key: String,
 }
 
 impl Default for PaintApp {
@@ -252,6 +297,7 @@ impl Default for PaintApp {
             update_sha256: None,
             update_sha256_error: None,
             show_source_warning: false,
+            show_save_before_update: false,
             layer_drag: None,
             layer_drag_target: None,
             layer_row_rects: Vec::new(),
@@ -264,6 +310,9 @@ impl Default for PaintApp {
             layer_filter: None,
             show_layer_outline: true,
             active_layer_bbox: None,
+            smart_guides: Vec::new(),
+            snap_candidates_x: Vec::new(),
+            snap_candidates_y: Vec::new(),
             gradient_type: GradientType::Linear,
             gradient_stops: None,
             show_gradient_editor: false,
@@ -284,6 +333,8 @@ impl Default for PaintApp {
             new_w: DEFAULT_W as i32,
             new_h: DEFAULT_H as i32,
             new_bg: Color32::WHITE,
+            new_transparent: false,
+            transparent_bg: false,
             show_glitch: false,
             glitch_rgb: 8,
             glitch_slices: 12,
@@ -322,6 +373,16 @@ impl Default for PaintApp {
             text_input: "CYBERGRUNGE".to_string(),
             text_size: 3,
             text_mode: TextMode::Normal,
+            text_align: TextAlign::Left,
+            editing_text_layer: None,
+            font_preview_tex: None,
+            font_preview_key: String::new(),
+            text_preview_tex: None,
+            text_preview_key: String::new(),
+            selected_layers: vec![0],
+            align_target: AlignTarget::Canvas,
+            dither_preview_tex: None,
+            dither_preview_key: String::new(),
         };
         // Recuperação de crash (v11): se o último uso deixou um backup
         // automático sem salvar, oferece restaurar ao abrir.
@@ -398,6 +459,48 @@ impl PaintApp {
         self.start_update_check();
     }
 
+    /// Lança o atualizador separado (v12) e fecha o app. O atualizador
+    /// baixa o código novo, recompila com cargo, troca o .exe (com
+    /// backup) e relança o app. Se o atualizador não estiver junto do
+    /// .exe, avisa e não fecha o app.
+    fn launch_updater_and_quit(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.status = "Não consegui localizar o .exe atual p/ atualizar.".to_string();
+            return;
+        };
+        let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let updater_name = if cfg!(windows) {
+            "cybergrunge-updater.exe"
+        } else {
+            "cybergrunge-updater"
+        };
+        let updater = exe_dir.join(updater_name);
+        if !updater.is_file() {
+            self.status = format!(
+                "Atualizador não encontrado (o {} tem que estar junto do cybergrunge.exe). Baixe o zip da v12 em {}.",
+                updater_name, UPDATE_RELEASES_URL
+            );
+            return;
+        }
+        let remote = self.update_remote.unwrap_or(APP_VERSION);
+        match std::process::Command::new(&updater)
+            .args([
+                "--exe",
+                &exe.to_string_lossy(),
+                "--dir",
+                &exe_dir.to_string_lossy(),
+                "--version",
+                &remote.to_string(),
+            ])
+            .spawn()
+        {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                self.status = format!("Não consegui abrir o atualizador: {}", e);
+            }
+        }
+    }
+
     fn push_undo(&mut self) {
         self.dirty = true;
         self.undo.push(self.layers.clone());
@@ -412,6 +515,7 @@ impl PaintApp {
             self.redo.push(self.layers.clone());
             self.layers = prev;
             self.active_layer = self.active_layer.min(self.layers.len().saturating_sub(1));
+            self.fix_layer_selection();
             self.texture_dirty = true;
             self.status = "Desfeito.".to_string();
         }
@@ -427,6 +531,7 @@ impl PaintApp {
             }
             self.layers = next;
             self.active_layer = self.active_layer.min(self.layers.len().saturating_sub(1));
+            self.fix_layer_selection();
             self.texture_dirty = true;
             self.status = "Refeito.".to_string();
         }
@@ -534,8 +639,9 @@ impl PaintApp {
     }
 
     fn erase_px(&mut self, x: i32, y: i32) {
-        // Apaga na camada ativa: branco no Fundo, transparente nas outras
-        let c = if self.active_layer == 0 {
+        // Apaga na camada ativa: branco no Fundo, transparente nas outras;
+        // com fundo transparente (v12), apaga p/ transparente até no Fundo.
+        let c = if self.active_layer == 0 && !self.transparent_bg {
             Rgba([255, 255, 255, 255])
         } else {
             Rgba([0, 0, 0, 0])
@@ -543,8 +649,71 @@ impl PaintApp {
         self.set_px(x, y, c);
     }
 
+    /// Cor da borracha: a cor de fundo (como no Paint clássico) — ou
+    /// transparente quando o documento tem fundo transparente (v12).
+    fn eraser_color(&self) -> Rgba<u8> {
+        if self.transparent_bg {
+            Rgba([0, 0, 0, 0])
+        } else {
+            rgba(self.bg)
+        }
+    }
+
+    /// Alterna o fundo do documento entre transparente e sólido (v12).
+    /// Ligar: se a camada Fundo for uma cor sólida única, ela é limpa
+    /// p/ transparente (o caso do canvas branco novo ou do JPG aberto);
+    /// senão, só o modo muda e o branco existente continua lá — apague
+    /// com a borracha p/ revelar a transparência. Desligar: os pixels
+    /// transparentes do Fundo viram branco, p/ o documento voltar a
+    /// ser opaco (a base do flatten volta a ser branca).
+    fn toggle_transparent_bg(&mut self) {
+        if self.layers.is_empty() {
+            return;
+        }
+        self.push_undo();
+        if !self.transparent_bg {
+            let uniform = {
+                let img = &self.layers[0].image;
+                let first = *img.get_pixel(0, 0);
+                first[3] == 255 && img.pixels().all(|p| *p == first)
+            };
+            if uniform {
+                for p in self.layers[0].image.pixels_mut() {
+                    *p = Rgba([0, 0, 0, 0]);
+                }
+                self.status = "Fundo transparente — o fundo sólido foi removido.".to_string();
+            } else {
+                self.status = "Fundo transparente — o conteúdo existente continua; apague o branco com a borracha p/ revelar a transparência.".to_string();
+            }
+            self.transparent_bg = true;
+        } else {
+            for p in self.layers[0].image.pixels_mut() {
+                if p[3] == 0 {
+                    *p = Rgba([255, 255, 255, 255]);
+                }
+            }
+            self.transparent_bg = false;
+            self.status = "Fundo sólido (branco) — áreas transparentes do Fundo viraram branco.".to_string();
+        }
+        self.texture_dirty = true;
+    }
+
     fn flatten(&self) -> RgbaImage {
         self.flatten_with(None)
+    }
+
+    /// Achata uma imagem RGBA sobre branco opaco (p/ salvar JPG, que
+    /// não tem canal alfa) — v12.
+    fn flatten_over_white(img: &RgbaImage) -> RgbaImage {
+        let mut out = img.clone();
+        for p in out.pixels_mut() {
+            let a = p[3] as f32 / 255.0;
+            for i in 0..3 {
+                p[i] = (p[i] as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            }
+            p[3] = 255;
+        }
+        out
     }
 
     fn flatten_with(&self, preview: Option<BlendMode>) -> RgbaImage {
@@ -554,8 +723,15 @@ impl PaintApp {
         // (é o que permite arrastar pra fora e voltar sem cortar).
         let (w, h) = (self.canvas.width(), self.canvas.height());
         let mut out = RgbaImage::new(w, h);
+        // Fundo transparente (v12): começa transparente; senão, branco
+        // opaco (o comportamento de sempre).
+        let base = if self.transparent_bg {
+            Rgba([0, 0, 0, 0])
+        } else {
+            Rgba([255, 255, 255, 255])
+        };
         for p in out.pixels_mut() {
-            *p = Rgba([255, 255, 255, 255]);
+            *p = base;
         }
         for (li, layer) in self.layers.iter().enumerate() {
             if !layer.visible || layer.opacity * layer.fill <= 0.0 {
@@ -571,6 +747,7 @@ impl PaintApp {
                 }
                 let (cx, cy) = (cx as u32, cy as u32);
                 let dst = *out.get_pixel(cx, cy);
+                let d_a = dst[3] as f32 / 255.0;
                 let a = (src[3] as f32 / 255.0) * layer.opacity * layer.fill;
                 let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0];
                 let s = [src[0] as f32 / 255.0, src[1] as f32 / 255.0, src[2] as f32 / 255.0];
@@ -579,7 +756,13 @@ impl PaintApp {
                 } else {
                     layer.blend
                 };
-                let mut b = blend_rgb(mode, d, s, cx, cy);
+                // Sem nada embaixo (transparente), o modo não tem com o
+                // que misturar: o resultado é a própria cor de origem.
+                let mut b = if d_a <= 0.0 {
+                    s
+                } else {
+                    blend_rgb(mode, d, s, cx, cy)
+                };
                 // Prévia ao vivo do diálogo de Ajustes (só na tela;
                 // salvar/copiar usam flatten() sem prévia)
                 if li == self.active_layer {
@@ -591,11 +774,17 @@ impl PaintApp {
                         }
                     }
                 }
-                let mut rgb = [0u8; 3];
-                for i in 0..3 {
-                    rgb[i] = ((b[i] * a + d[i] * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
+                // Composição "over" com alfa de verdade (v12): com o
+                // fundo opaco (d_a = 1) isso é idêntico ao cálculo antigo.
+                let out_a = a + d_a * (1.0 - a);
+                let mut rgba = [0u8; 4];
+                if out_a > 0.0 {
+                    for i in 0..3 {
+                        rgba[i] = ((b[i] * a + d[i] * d_a * (1.0 - a)) / out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
-                out.put_pixel(cx, cy, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+                out.put_pixel(cx, cy, Rgba(rgba));
             }
         }
         out
@@ -611,6 +800,7 @@ impl PaintApp {
         let n = self.layers.len() + 1;
         self.layers.push(Layer::new(&format!("Camada {}", n), w, h, None));
         self.active_layer = self.layers.len() - 1;
+        self.fix_layer_selection();
         self.texture_dirty = true;
         self.status = format!("Nova camada criada ({} camadas).", self.layers.len());
     }
@@ -624,7 +814,13 @@ impl PaintApp {
         copy.name = format!("{} cópia", copy.name);
         let idx = self.active_layer + 1;
         self.layers.insert(idx, copy);
+        for x in &mut self.selected_layers {
+            if *x >= idx {
+                *x += 1;
+            }
+        }
         self.active_layer = idx;
+        self.fix_layer_selection();
         self.texture_dirty = true;
     }
 
@@ -634,8 +830,16 @@ impl PaintApp {
             return;
         }
         self.push_undo();
-        self.layers.remove(self.active_layer);
+        let removed = self.active_layer;
+        self.layers.remove(removed);
+        self.selected_layers.retain(|&x| x != removed);
+        for x in &mut self.selected_layers {
+            if *x > removed {
+                *x -= 1;
+            }
+        }
         self.active_layer = self.active_layer.min(self.layers.len() - 1);
+        self.fix_layer_selection();
         self.texture_dirty = true;
     }
 
@@ -647,7 +851,15 @@ impl PaintApp {
         }
         self.push_undo();
         self.layers.swap(i, j);
+        for x in &mut self.selected_layers {
+            if *x == i {
+                *x = j;
+            } else if *x == j {
+                *x = i;
+            }
+        }
         self.active_layer = j;
+        self.fix_layer_selection();
         self.texture_dirty = true;
     }
 
@@ -659,7 +871,17 @@ impl PaintApp {
         self.push_undo();
         let layer = self.layers.remove(from);
         self.layers.insert(to, layer);
+        for x in &mut self.selected_layers {
+            if *x == from {
+                *x = to;
+            } else if from < to && *x > from && *x <= to {
+                *x -= 1;
+            } else if to < from && *x >= to && *x < from {
+                *x += 1;
+            }
+        }
         self.active_layer = to;
+        self.fix_layer_selection();
         self.texture_dirty = true;
         self.status = format!("Camada movida para a posição {}.", to + 1);
     }
@@ -670,8 +892,16 @@ impl PaintApp {
             return;
         }
         self.push_undo();
-        let top = self.layers.remove(self.active_layer);
+        let removed = self.active_layer;
+        let top = self.layers.remove(removed);
+        self.selected_layers.retain(|&x| x != removed);
+        for x in &mut self.selected_layers {
+            if *x > removed {
+                *x -= 1;
+            }
+        }
         self.active_layer -= 1;
+        self.fix_layer_selection();
         // Achata a camada de cima sobre a de baixo (modo Normal, respeitando opacidade).
         // Cada camada tem seu offset: o pixel (x, y) da de cima está na tela
         // em (x + top.offset) e na de baixo em (tela - below.offset).
@@ -713,16 +943,23 @@ impl PaintApp {
             blend: BlendMode::Normal,
             offset: (0, 0),
             locked: false,
+            text: None,
         }];
         self.active_layer = 0;
+        self.fix_layer_selection();
         self.texture_dirty = true;
         self.status = "Imagem achatada em uma camada só.".to_string();
     }
 
     fn new_canvas(&mut self, w: u32, h: u32) {
         self.push_undo();
-        let bg = rgba(self.new_bg);
-        self.layers = vec![Layer::new("Fundo", w, h, Some(bg))];
+        self.transparent_bg = self.new_transparent;
+        let bg = if self.new_transparent {
+            None
+        } else {
+            Some(rgba(self.new_bg))
+        };
+        self.layers = vec![Layer::new("Fundo", w, h, bg)];
         self.active_layer = 0;
         self.canvas = RgbaImage::new(w, h);
         self.file_path = None;
@@ -730,13 +967,17 @@ impl PaintApp {
         self.selection = None;
         self.selection_img = None;
         self.texture_dirty = true;
-        self.status = format!("Novo desenho {}x{}.", w, h);
+        self.status = if self.transparent_bg {
+            format!("Novo desenho {}x{} com fundo transparente.", w, h)
+        } else {
+            format!("Novo desenho {}x{}.", w, h)
+        };
     }
 
     fn clear(&mut self) {
         self.push_undo();
         let idx = self.active_layer;
-        let fill = if idx == 0 {
+        let fill = if idx == 0 && !self.transparent_bg {
             Rgba([255, 255, 255, 255])
         } else {
             Rgba([0, 0, 0, 0])
@@ -2205,6 +2446,7 @@ impl PaintApp {
             blend: BlendMode::Normal,
             offset: (0, 0),
             locked: false,
+            text: None,
         });
         self.active_layer = self.layers.len() - 1;
         self.texture_dirty = true;
@@ -2291,6 +2533,7 @@ impl PaintApp {
             blend: BlendMode::Overlay,
             offset: (0, 0),
             locked: false,
+            text: None,
         });
         self.active_layer = self.layers.len() - 1;
         self.texture_dirty = true;
@@ -2553,6 +2796,145 @@ impl PaintApp {
         self.layers[idx].offset.1 += dy;
         Self::grow_layer_to_cover(&mut self.layers[idx], cw, ch);
         self.texture_dirty = true;
+    }
+
+    /// Limiar do snap em pixels do canvas (8 px de tela, como no Photoshop).
+    fn snap_threshold(&self) -> i32 {
+        snap_threshold_canvas(self.zoom)
+    }
+
+    /// Recalcula os candidatos de snap: bordas/centros do canvas e das
+    /// outras camadas visíveis (a ativa fica de fora).
+    fn refresh_snap_candidates(&mut self) {
+        let (cw, ch) = (self.canvas.width() as i32, self.canvas.height() as i32);
+        let (xs, ys) = collect_candidates(cw, ch, &self.layers, self.active_layer);
+        self.snap_candidates_x = xs;
+        self.snap_candidates_y = ys;
+    }
+
+    /// Camadas alvo do painel Alinhamento (v12): as selecionadas
+    /// (Ctrl+clique no painel), quando há mais de uma; senão, só a
+    /// camada ativa.
+    fn align_targets(&self) -> Vec<usize> {
+        let mut targets: Vec<usize> = self
+            .selected_layers
+            .iter()
+            .copied()
+            .filter(|&i| i < self.layers.len())
+            .collect();
+        if targets.len() <= 1 {
+            targets = vec![self.active_layer.min(self.layers.len().saturating_sub(1))];
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
+    /// Alinha as camadas alvo com a borda pedida do alvo (tela ou seleção).
+    fn align_layers(&mut self, edge: AlignEdge, target: AlignTarget) {
+        if self.layers.is_empty() {
+            return;
+        }
+        let targets = self.align_targets();
+        let target_rect = match target {
+            AlignTarget::Canvas => (0, 0, self.canvas.width() as i32 - 1, self.canvas.height() as i32 - 1),
+            AlignTarget::Selection => match self.selection {
+                Some(s) => s,
+                None => {
+                    self.status = "Sem seleção — alinhe à Tela ou faça uma seleção.".to_string();
+                    return;
+                }
+            },
+        };
+        let mut bboxes = Vec::new();
+        for &i in &targets {
+            match layer_content_bbox(&self.layers[i]) {
+                Some(b) => bboxes.push(b),
+                None => {
+                    self.status = "Uma das camadas está vazia — não dá p/ alinhar.".to_string();
+                    return;
+                }
+            }
+        }
+        let deltas = align_deltas(&bboxes, target_rect, edge);
+        let skipped = self.apply_layer_deltas(&targets, &deltas);
+        self.status = format!(
+            "Alinhado: {} ({}).{}",
+            edge.name(),
+            target.name(),
+            if skipped > 0 {
+                format!(" {} camada(s) trancada(s) não foram movidas.", skipped)
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    /// Distribui as camadas alvo com espaçamento igual no eixo.
+    fn distribute_layers(&mut self, horizontal: bool) {
+        if self.layers.is_empty() {
+            return;
+        }
+        let targets = self.align_targets();
+        if targets.len() < 3 {
+            self.status = "Selecione 3 ou mais camadas p/ distribuir (Ctrl+clique).".to_string();
+            return;
+        }
+        let mut bboxes = Vec::new();
+        for &i in &targets {
+            match layer_content_bbox(&self.layers[i]) {
+                Some(b) => bboxes.push(b),
+                None => {
+                    self.status = "Uma das camadas está vazia — não dá p/ distribuir.".to_string();
+                    return;
+                }
+            }
+        }
+        let deltas = distribute_deltas(&bboxes, horizontal);
+        let skipped = self.apply_layer_deltas(&targets, &deltas);
+        self.status = format!(
+            "Distribuído: espaçamento igual {}.{}",
+            if horizontal { "horizontal" } else { "vertical" },
+            if skipped > 0 {
+                format!(" {} camada(s) trancada(s) não foram movidas.", skipped)
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    /// Aplica os deslocamentos às camadas (pulando as trancadas).
+    /// Devolve quantas camadas trancadas foram puladas.
+    fn apply_layer_deltas(&mut self, targets: &[usize], deltas: &[(i32, i32)]) -> usize {
+        if targets.iter().zip(deltas.iter()).all(|(_, d)| *d == (0, 0)) {
+            return 0;
+        }
+        self.push_undo();
+        let (cw, ch) = (self.canvas.width() as i32, self.canvas.height() as i32);
+        let mut skipped = 0;
+        for (&idx, &(dx, dy)) in targets.iter().zip(deltas.iter()) {
+            if self.layers[idx].locked {
+                skipped += 1;
+                continue;
+            }
+            self.layers[idx].offset.0 += dx;
+            self.layers[idx].offset.1 += dy;
+            Self::grow_layer_to_cover(&mut self.layers[idx], cw, ch);
+        }
+        self.texture_dirty = true;
+        skipped
+    }
+
+    /// Mantém a seleção de camadas válida depois de excluir, duplicar,
+    /// reordenar ou achatar: tira índices fora do range e garante que
+    /// a camada ativa está selecionada.
+    fn fix_layer_selection(&mut self) {
+        self.selected_layers.retain(|&i| i < self.layers.len());
+        if !self.layers.is_empty() && !self.selected_layers.contains(&self.active_layer) {
+            self.selected_layers.push(self.active_layer);
+        }
+        self.selected_layers.sort_unstable();
+        self.selected_layers.dedup();
     }
 
     fn grunge_stamp(&mut self, x: i32, y: i32) {
@@ -3369,78 +3751,38 @@ impl PaintApp {
     }
 
     /// Carrega as fontes do sistema (Windows: C:\Windows\Fonts; Linux:
-    /// /usr/share/fonts e ~/.fonts), na primeira vez que o texto é usado.
-    /// Guarda só o nome do arquivo + os bytes; a fonte é parseada na
-    /// hora de renderizar (ab_glyph).
+    /// /usr/share/fonts, ~/.fonts e ~/.local/share/fonts), na primeira
+    /// vez que o texto é usado. A lista traz o nome real da família
+    /// (tabela `name` do arquivo) e o estilo, até 200 fontes — só nome
+    /// + caminho, os bytes são lidos na hora de renderizar (v12: sem
+    /// o limite de 40 da v8/v11, que cortava a lista no Windows).
     fn load_system_fonts(&mut self) {
         if self.fonts_loaded {
             return;
         }
         self.fonts_loaded = true;
-        let mut dirs: Vec<std::path::PathBuf> = vec![];
-        #[cfg(windows)]
-        {
-            if let Ok(windir) = std::env::var("WINDIR") {
-                dirs.push(std::path::PathBuf::from(windir).join("Fonts"));
-            }
-            dirs.push(std::path::PathBuf::from("C:\\Windows\\Fonts"));
-        }
-        #[cfg(not(windows))]
-        {
-            dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
-            if let Ok(home) = std::env::var("HOME") {
-                dirs.push(std::path::PathBuf::from(home).join(".fonts"));
-            }
-        }
-        fn scan(dir: &std::path::Path, depth: u32, found: &mut Vec<(String, Vec<u8>)>) {
-            if depth > 2 || found.len() >= 40 {
-                return;
-            }
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        scan(&p, depth + 1, found);
-                        continue;
-                    }
-                    let is_font = p.extension().map(|x| {
-                        let s = x.to_string_lossy().to_lowercase();
-                        s == "ttf" || s == "otf"
-                    }).unwrap_or(false);
-                    if !is_font {
-                        continue;
-                    }
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if ab_glyph::FontArc::try_from_vec(bytes.clone()).is_ok() {
-                            let name = p
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "Fonte".to_string());
-                            found.push((name, bytes));
-                        }
-                    }
-                    if found.len() >= 40 {
-                        return;
-                    }
-                }
-            }
-        }
-        let mut found: Vec<(String, Vec<u8>)> = vec![];
-        for d in &dirs {
-            scan(d, 0, &mut found);
-        }
-        found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-        found.dedup_by(|a, b| a.0 == b.0);
-        self.fonts = found;
+        self.fonts = scan_system_fonts();
     }
 
     /// Renderiza o texto numa imagem com a fonte escolhida: fonte do
     /// sistema (ab_glyph) ou a fonte pixel 3x5 embutida.
     fn render_text_image_font(&self, text: &str, scale: i32, color: Rgba<u8>) -> RgbaImage {
-        if self.text_font == "Pixel (3×5)" {
+        self.render_text_line(text, scale, color, &self.text_font)
+    }
+
+    /// Uma linha de texto com uma fonte explícita (p/ camadas de texto,
+    /// que guardam a fonte nos próprios dados, não na fonte atual do
+    /// diálogo). Os bytes da fonte são lidos do caminho na hora.
+    fn render_text_line(&self, text: &str, scale: i32, color: Rgba<u8>, font_name: &str) -> RgbaImage {
+        if font_name == "Pixel (3×5)" {
             return self.render_text_image(text, scale, color);
         }
-        let Some(bytes) = self.fonts.iter().find(|(n, _)| n == &self.text_font).map(|(_, b)| b.clone()) else {
+        let Some(bytes) = self
+            .fonts
+            .iter()
+            .find(|f| f.name == font_name)
+            .and_then(|f| std::fs::read(&f.path).ok())
+        else {
             return self.render_text_image(text, scale, color);
         };
         let Ok(font) = ab_glyph::FontArc::try_from_vec(bytes) else {
@@ -3495,6 +3837,54 @@ impl PaintApp {
         img
     }
 
+    /// Renderiza um texto de várias linhas num bloco, com alinhamento
+    /// (v12): Esquerda/Centro/Direita alinham cada linha dentro da
+    /// largura da linha mais larga; Justificado distribui o espaço
+    /// extra entre as palavras de cada linha (menos a última).
+    fn render_text_block(&self, text: &str, scale: i32, color: Rgba<u8>, align: TextAlign, font: &str) -> RgbaImage {
+        let mut lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            lines.push("");
+        }
+        let rendered: Vec<RgbaImage> = lines.iter().map(|l| self.render_text_line(l, scale, color, font)).collect();
+        let block_w = rendered.iter().map(|i| i.width()).max().unwrap_or(1);
+        let gap = scale.max(1) as u32;
+        let block_h: u32 = rendered.iter().map(|i| i.height()).sum::<u32>() + gap * (rendered.len().saturating_sub(1) as u32);
+        let mut out = RgbaImage::new(block_w.max(1), block_h.max(1));
+        let mut y = 0u32;
+        let n = rendered.len();
+        for (idx, line_img) in rendered.iter().enumerate() {
+            let line = lines[idx];
+            let lw = line_img.width();
+            if align == TextAlign::Justify && idx + 1 < n && line.contains(' ') && lw < block_w {
+                let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                if words.len() > 1 {
+                    let word_imgs: Vec<RgbaImage> = words.iter().map(|w| self.render_text_line(w, scale, color, font)).collect();
+                    let words_w: u32 = word_imgs.iter().map(|i| i.width()).sum();
+                    let extra = block_w.saturating_sub(words_w) as i32;
+                    let gaps = (words.len() - 1) as i32;
+                    let base = extra / gaps;
+                    let rem = extra % gaps;
+                    let mut x = 0i32;
+                    for (wi, wimg) in word_imgs.iter().enumerate() {
+                        Self::blit_rgba(&mut out, wimg, x, y as i32);
+                        x += wimg.width() as i32;
+                        if wi + 1 < word_imgs.len() {
+                            x += base + if (wi as i32) < rem { 1 } else { 0 };
+                        }
+                    }
+                } else {
+                    Self::blit_rgba(&mut out, line_img, 0, y as i32);
+                }
+            } else {
+                let xoff = ((block_w - lw) as f32 * align.factor()) as i32;
+                Self::blit_rgba(&mut out, line_img, xoff, y as i32);
+            }
+            y += line_img.height() + gap;
+        }
+        out
+    }
+
     /// Cola uma imagem com alfa sobre outra (coords da imagem de destino).
     fn blit_rgba(dst: &mut RgbaImage, src: &RgbaImage, dx: i32, dy: i32) {
         for (x, y, pix) in src.enumerate_pixels() {
@@ -3515,43 +3905,43 @@ impl PaintApp {
         }
     }
 
-    fn draw_text_mode(&mut self, x: i32, y: i32, text: &str, scale: i32, mode: TextMode) {
-        let fg = rgba(self.fg);
-        let (x, y) = self.layer_coords(x, y);
+    /// Renderiza o texto com o estilo (modo) aplicado e devolve só a
+    /// imagem do texto (fundo transparente). Usado pelo `draw_text_mode`
+    /// (texto direto na camada ativa) e pelas camadas de texto editáveis
+    /// (v12), que redesenham a imagem a partir dos dados.
+    fn render_text_block_image(&mut self, text: &str, scale: i32, color: Rgba<u8>, mode: TextMode, align: TextAlign, font: &str) -> RgbaImage {
+        let fg = color;
         match mode {
             TextMode::Normal | TextMode::Pixel => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
-                Self::blit_rgba(&mut img, &tmp, x, y);
-                self.set_active(img);
+                self.render_text_block(text, scale, fg, align, font)
             }
             TextMode::Glitch => {
-                let mut img = self.active_clone();
-                let red = self.render_text_image_font(text, scale, Rgba([255, 0, 60, 255]));
-                let cyan = self.render_text_image_font(text, scale, Rgba([53, 221, 235, 255]));
-                let main = self.render_text_image_font(text, scale, fg);
-                Self::blit_rgba(&mut img, &red, x - 2, y);
-                Self::blit_rgba(&mut img, &cyan, x + 2, y);
-                Self::blit_rgba(&mut img, &main, x, y);
-                self.set_active(img);
+                let red = self.render_text_block(text, scale, Rgba([255, 0, 60, 255]), align, font);
+                let cyan = self.render_text_block(text, scale, Rgba([53, 221, 235, 255]), align, font);
+                let main = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(main.width() + 4, main.height());
+                Self::blit_rgba(&mut img, &red, 0, 0);
+                Self::blit_rgba(&mut img, &cyan, 4, 0);
+                Self::blit_rgba(&mut img, &main, 2, 0);
+                img
             }
             TextMode::Liquid => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
                 for (px, py, pix) in tmp.enumerate_pixels() {
                     if pix[3] > 0 {
                         let oy = ((px as f32 * 0.2).sin() * 3.0) as i32;
-                        let (tx, ty) = (x + px as i32, y + py as i32 + oy);
-                        if Self::img_in_bounds(&img, tx, ty) {
+                        let (tx, ty) = (px as i32, py as i32 + oy);
+                        if tx >= 0 && ty >= 0 && (tx as u32) < img.width() && (ty as u32) < img.height() {
                             img.put_pixel(tx as u32, ty as u32, *pix);
                         }
                     }
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Outline => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
                 for (px, py, pix) in tmp.enumerate_pixels() {
                     if pix[3] > 0 {
                         let edge = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| {
@@ -3560,18 +3950,15 @@ impl PaintApp {
                                 || tmp.get_pixel(nx as u32, ny as u32)[3] == 0
                         });
                         if edge {
-                            let (tx, ty) = (x + px as i32, y + py as i32);
-                            if Self::img_in_bounds(&img, tx, ty) {
-                                img.put_pixel(tx as u32, ty as u32, *pix);
-                            }
+                            img.put_pixel(px, py, *pix);
                         }
                     }
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Noise => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
                 for (px, py, pix) in tmp.enumerate_pixels() {
                     if pix[3] > 0 {
                         let c = Rgba([
@@ -3580,46 +3967,52 @@ impl PaintApp {
                             (self.next_rand() % 256) as u8,
                             255,
                         ]);
-                        let (tx, ty) = (x + px as i32, y + py as i32);
-                        if Self::img_in_bounds(&img, tx, ty) {
-                            img.put_pixel(tx as u32, ty as u32, c);
-                        }
+                        img.put_pixel(px, py, c);
                     }
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Displace => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
                 for (px, py, pix) in tmp.enumerate_pixels() {
                     if pix[3] > 0 {
                         let jx = (self.next_rand() % 5) as i32 - 2;
-                        let (tx, ty) = (x + px as i32 + jx, y + py as i32);
-                        if Self::img_in_bounds(&img, tx, ty) {
+                        let (tx, ty) = (px as i32 + jx, py as i32);
+                        if tx >= 0 && ty >= 0 && (tx as u32) < img.width() && (ty as u32) < img.height() {
                             img.put_pixel(tx as u32, ty as u32, *pix);
                         }
                     }
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Vertical => {
-                let mut img = self.active_clone();
-                let mut cy = y;
+                // Vertical ignora o alinhamento (um glifo por linha).
+                let mut imgs: Vec<RgbaImage> = vec![];
+                let mut w = 0u32;
+                let mut h = 0u32;
                 for ch in text.chars() {
-                    let ch_img = self.render_text_image_font(&ch.to_string(), scale, fg);
-                    Self::blit_rgba(&mut img, &ch_img, x, cy);
+                    let ch_img = self.render_text_line(&ch.to_string(), scale, fg, font);
+                    w = w.max(ch_img.width());
+                    h += ch_img.height() + scale as u32;
+                    imgs.push(ch_img);
+                }
+                let mut img = RgbaImage::new(w.max(1), h.max(1));
+                let mut cy = 0i32;
+                for ch_img in &imgs {
+                    Self::blit_rgba(&mut img, ch_img, 0, cy);
                     cy += ch_img.height() as i32 + scale;
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Broken => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
-                Self::blit_rgba(&mut img, &tmp, x, y);
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
+                Self::blit_rgba(&mut img, &tmp, 0, 0);
                 let (tw, th) = (tmp.width() as i32, tmp.height() as i32);
                 for _ in 0..(tw * 2) {
-                    let bx = x + (self.next_rand() % (tw as u64 + 1)) as i32;
-                    let by = y + (self.next_rand() % (th as u64 + 1)) as i32;
+                    let bx = (self.next_rand() % (tw as u64 + 1)) as i32;
+                    let by = (self.next_rand() % (th as u64 + 1)) as i32;
                     for dy in 0..3 {
                         for dx in 0..3 {
                             if Self::img_in_bounds(&img, bx + dx, by + dy) {
@@ -3628,25 +4021,103 @@ impl PaintApp {
                         }
                     }
                 }
-                self.set_active(img);
+                img
             }
             TextMode::Distressed => {
-                let tmp = self.render_text_image_font(text, scale, fg);
-                let mut img = self.active_clone();
-                Self::blit_rgba(&mut img, &tmp, x, y);
+                let tmp = self.render_text_block(text, scale, fg, align, font);
+                let mut img = RgbaImage::new(tmp.width(), tmp.height());
+                Self::blit_rgba(&mut img, &tmp, 0, 0);
                 let (tw, th) = (tmp.width() as i32, tmp.height() as i32);
                 for _ in 0..(tw * 2) {
-                    let bx = x + (self.next_rand() % (tw as u64 + 1)) as i32;
-                    let by = y + (self.next_rand() % (th as u64 + 1)) as i32;
+                    let bx = (self.next_rand() % (tw as u64 + 1)) as i32;
+                    let by = (self.next_rand() % (th as u64 + 1)) as i32;
                     if Self::img_in_bounds(&img, bx, by) {
                         img.put_pixel(bx as u32, by as u32, Rgba([0, 0, 0, 0]));
                     }
                 }
-                self.set_active(img);
+                img
             }
         }
+    }
+
+    fn draw_text_mode(&mut self, x: i32, y: i32, text: &str, scale: i32, mode: TextMode) {
+        let fg = rgba(self.fg);
+        let font = self.text_font.clone();
+        let align = self.text_align;
+        let tmp = self.render_text_block_image(text, scale, fg, mode, align, &font);
+        let (x, y) = self.layer_coords(x, y);
+        let mut img = self.active_clone();
+        Self::blit_rgba(&mut img, &tmp, x, y);
+        self.set_active(img);
         self.texture_dirty = true;
         self.status = format!("Texto aplicado ({}).", mode.name());
+    }
+
+    /// Aplica (ou reaplica) os dados de uma camada de texto viva (v12):
+    /// limpa a imagem da camada e redesenha o texto a partir dos dados
+    /// (texto + fonte + tamanho + cor + estilo + alinhamento), na
+    /// posição guardada. Editar o texto nunca perde qualidade, porque
+    /// o desenho parte dos dados, não dos pixels antigos.
+    fn apply_text_layer(&mut self, idx: usize, data: &TextData) {
+        if idx >= self.layers.len() {
+            return;
+        }
+        let (w, h) = (self.layers[idx].image.width(), self.layers[idx].image.height());
+        let mut img = RgbaImage::new(w, h);
+        let tmp = self.render_text_block_image(&data.text, data.size, Rgba(data.color), data.mode, data.align, &data.font.clone());
+        let (x, y) = self.layer_coords(data.pos.0, data.pos.1);
+        Self::blit_rgba(&mut img, &tmp, x, y);
+        self.layers[idx].image = img;
+        self.layers[idx].text = Some(data.clone());
+        self.texture_dirty = true;
+    }
+
+    /// Cria uma camada de texto nova com os dados e a deixa ativa.
+    fn create_text_layer(&mut self, data: &TextData) {
+        let (w, h) = (self.canvas.width(), self.canvas.height());
+        let n = self.layers.iter().filter(|l| l.name.starts_with("Texto")).count() + 1;
+        let name = if n <= 1 { "Texto".to_string() } else { format!("Texto {}", n) };
+        self.layers.push(Layer::new(&name, w, h, None));
+        let idx = self.layers.len() - 1;
+        self.active_layer = idx;
+        self.fix_layer_selection();
+        self.apply_text_layer(idx, data);
+        self.status = format!("Camada de texto criada: {} (duplo clique na camada p/ editar).", name);
+    }
+
+    /// Abre o diálogo de texto p/ editar a camada de texto ativa.
+    /// Devolve false quando a camada ativa não é uma camada de texto.
+    fn edit_active_text_layer(&mut self) -> bool {
+        let Some(data) = self.layers.get(self.active_layer).and_then(|l| l.text.clone()) else {
+            return false;
+        };
+        self.load_system_fonts();
+        self.editing_text_layer = Some(self.active_layer);
+        self.text_input = data.text;
+        self.text_font = data.font;
+        self.text_size = data.size;
+        self.text_mode = data.mode;
+        self.text_align = data.align;
+        self.text_pos = data.pos;
+        self.show_text_dialog = true;
+        true
+    }
+
+    /// Rasteriza a camada de texto ativa (v12): a imagem fica como
+    /// está, mas os dados do texto são descartados — a camada vira
+    /// uma camada normal e não dá mais p/ editar o texto.
+    fn rasterize_text_layer(&mut self) {
+        let Some(layer) = self.layers.get_mut(self.active_layer) else {
+            return;
+        };
+        if layer.text.is_none() {
+            self.status = "A camada ativa não é uma camada de texto.".to_string();
+            return;
+        }
+        self.push_undo();
+        self.layers[self.active_layer].text = None;
+        self.texture_dirty = true;
+        self.status = "Camada de texto rasterizada (virou imagem fixa).".to_string();
     }
 
     fn vhs_effect(&mut self) {
@@ -3680,186 +4151,11 @@ impl PaintApp {
         }
     }
 
-    fn quantize_pixel(p: [f32; 3], palette: DitherPalette, levels: i32) -> [f32; 3] {
-        match palette {
-            DitherPalette::PretoBranco => {
-                let l = (p[0] + p[1] + p[2]) / 3.0;
-                let v = if l >= 128.0 { 255.0 } else { 0.0 };
-                [v, v, v]
-            }
-            DitherPalette::Cinza => {
-                let l = (p[0] + p[1] + p[2]) / 3.0;
-                let step = 255.0 / (levels as f32 - 1.0).max(1.0);
-                let v = (l / step).round() * step;
-                [v, v, v]
-            }
-            DitherPalette::GameBoy => {
-                let l = (p[0] + p[1] + p[2]) / 3.0;
-                let tones = [15.0, 83.0, 151.0, 224.0];
-                let v = *tones.iter().min_by(|a, b| (l - **a).abs().partial_cmp(&(l - **b).abs()).unwrap()).unwrap();
-                [v, v, v]
-            }
-            DitherPalette::PaletaXP => {
-                let pal: [[f32; 3]; 16] = [
-                    [0.0, 0.0, 0.0], [127.0, 127.0, 127.0], [136.0, 0.0, 21.0], [237.0, 28.0, 36.0],
-                    [255.0, 127.0, 39.0], [255.0, 242.0, 0.0], [34.0, 177.0, 76.0], [0.0, 162.0, 232.0],
-                    [63.0, 72.0, 204.0], [163.0, 73.0, 164.0], [255.0, 255.0, 255.0], [195.0, 195.0, 195.0],
-                    [185.0, 122.0, 87.0], [255.0, 174.0, 201.0], [255.0, 201.0, 14.0], [181.0, 230.0, 29.0],
-                ];
-                let mut best = pal[0];
-                let mut best_d = f32::MAX;
-                for c in pal {
-                    let d = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
-                    if d < best_d {
-                        best_d = d;
-                        best = c;
-                    }
-                }
-                best
-            }
-            DitherPalette::Cga => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [0.0, 0.0, 170.0], [0.0, 170.0, 0.0], [0.0, 170.0, 170.0],
-                [170.0, 0.0, 0.0], [170.0, 0.0, 170.0], [170.0, 85.0, 0.0], [170.0, 170.0, 170.0],
-                [85.0, 85.0, 85.0], [85.0, 85.0, 255.0], [85.0, 255.0, 85.0], [85.0, 255.0, 255.0],
-                [255.0, 85.0, 85.0], [255.0, 85.0, 255.0], [255.0, 255.0, 85.0], [255.0, 255.0, 255.0],
-            ]),
-            DitherPalette::Pico8 => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [29.0, 43.0, 83.0], [126.0, 37.0, 83.0], [0.0, 135.0, 81.0],
-                [171.0, 82.0, 54.0], [95.0, 87.0, 79.0], [194.0, 195.0, 199.0], [255.0, 241.0, 232.0],
-                [255.0, 0.0, 77.0], [255.0, 163.0, 0.0], [255.0, 236.0, 39.0], [0.0, 228.0, 54.0],
-                [41.0, 173.0, 255.0], [131.0, 118.0, 156.0], [255.0, 119.0, 168.0], [255.0, 204.0, 170.0],
-            ]),
-            DitherPalette::Commodore64 => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [255.0, 255.0, 255.0], [136.0, 0.0, 0.0], [170.0, 255.0, 238.0],
-                [204.0, 68.0, 204.0], [0.0, 204.0, 85.0], [0.0, 0.0, 170.0], [238.0, 238.0, 119.0],
-                [221.0, 136.0, 85.0], [102.0, 68.0, 0.0], [255.0, 119.0, 119.0], [51.0, 51.0, 51.0],
-                [119.0, 119.0, 119.0], [170.0, 255.0, 102.0], [0.0, 136.0, 255.0], [187.0, 187.0, 187.0],
-            ]),
-            DitherPalette::ZxSpectrum => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [0.0, 0.0, 215.0], [215.0, 0.0, 0.0], [215.0, 0.0, 215.0],
-                [0.0, 215.0, 0.0], [0.0, 215.0, 215.0], [215.0, 215.0, 0.0], [215.0, 215.0, 215.0],
-                [0.0, 0.0, 255.0], [255.0, 0.0, 0.0], [255.0, 0.0, 255.0], [0.0, 255.0, 0.0],
-                [0.0, 255.0, 255.0], [255.0, 255.0, 0.0], [255.0, 255.0, 255.0],
-            ]),
-            DitherPalette::Sepia => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [64.0, 48.0, 32.0], [112.0, 66.0, 20.0],
-                [162.0, 122.0, 60.0], [210.0, 180.0, 140.0], [255.0, 240.0, 200.0],
-            ]),
-            DitherPalette::Vaporwave => nearest_palette(p, &[
-                [255.0, 113.0, 206.0], [1.0, 205.0, 254.0], [185.0, 103.0, 255.0],
-                [255.0, 251.0, 0.0], [0.0, 255.0, 159.0], [255.0, 0.0, 110.0],
-                [0.0, 0.0, 0.0], [255.0, 255.0, 255.0],
-            ]),
-            DitherPalette::Matrix => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, 90.0, 0.0],
-                [0.0, 160.0, 0.0], [0.0, 255.0, 65.0], [180.0, 255.0, 180.0],
-            ]),
-            DitherPalette::Fire => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [140.0, 20.0, 0.0],
-                [220.0, 80.0, 0.0], [255.0, 160.0, 0.0], [255.0, 240.0, 120.0],
-            ]),
-            DitherPalette::Ansi => nearest_palette(p, &[
-                [0.0, 0.0, 0.0], [170.0, 0.0, 0.0], [0.0, 170.0, 0.0], [170.0, 85.0, 0.0],
-                [0.0, 0.0, 170.0], [170.0, 0.0, 170.0], [0.0, 170.0, 170.0], [170.0, 170.0, 170.0],
-                [85.0, 85.0, 85.0], [255.0, 85.0, 85.0], [85.0, 255.0, 85.0], [255.0, 255.0, 85.0],
-                [85.0, 85.0, 255.0], [255.0, 85.0, 255.0], [85.0, 255.0, 255.0], [255.0, 255.0, 255.0],
-            ]),
-            DitherPalette::Cores => {
-                let step = 255.0 / (levels as f32 - 1.0).max(1.0);
-                [
-                    (p[0] / step).round() * step,
-                    (p[1] / step).round() * step,
-                    (p[2] / step).round() * step,
-                ]
-            }
-        }
-    }
+
 
     fn apply_dither(&mut self, mode: DitherMode, palette: DitherPalette, levels: i32) {
         let src = self.active_clone();
-        let (w, h) = (src.width() as usize, src.height() as usize);
-        let mut buf: Vec<[f32; 3]> = src.pixels().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
-        let mut out = src.clone();
-        // Kernels de difusão de erro: (dx, dy, peso). Soma dos pesos = 1.
-        let kernel: &[(isize, isize, f32)] = match mode {
-            DitherMode::FloydSteinberg => &[(1, 0, 7.0 / 16.0), (-1, 1, 3.0 / 16.0), (0, 1, 5.0 / 16.0), (1, 1, 1.0 / 16.0)],
-            DitherMode::Atkinson => &[(1, 0, 1.0 / 8.0), (2, 0, 1.0 / 8.0), (-1, 1, 1.0 / 8.0), (0, 1, 1.0 / 8.0), (1, 1, 1.0 / 8.0), (0, 2, 1.0 / 8.0)],
-            DitherMode::Jarvis => &[
-                (1, 0, 7.0 / 48.0), (2, 0, 5.0 / 48.0),
-                (-2, 1, 3.0 / 48.0), (-1, 1, 5.0 / 48.0), (0, 1, 7.0 / 48.0), (1, 1, 5.0 / 48.0), (2, 1, 3.0 / 48.0),
-                (-2, 2, 1.0 / 48.0), (-1, 2, 3.0 / 48.0), (0, 2, 5.0 / 48.0), (1, 2, 3.0 / 48.0), (2, 2, 1.0 / 48.0),
-            ],
-            DitherMode::Stucki => &[
-                (1, 0, 8.0 / 42.0), (2, 0, 4.0 / 42.0),
-                (-2, 1, 2.0 / 42.0), (-1, 1, 4.0 / 42.0), (0, 1, 8.0 / 42.0), (1, 1, 4.0 / 42.0), (2, 1, 2.0 / 42.0),
-                (-2, 2, 1.0 / 42.0), (-1, 2, 2.0 / 42.0), (0, 2, 4.0 / 42.0), (1, 2, 2.0 / 42.0), (2, 2, 1.0 / 42.0),
-            ],
-            DitherMode::Burkes => &[
-                (1, 0, 8.0 / 32.0), (2, 0, 4.0 / 32.0),
-                (-2, 1, 2.0 / 32.0), (-1, 1, 4.0 / 32.0), (0, 1, 8.0 / 32.0), (1, 1, 4.0 / 32.0), (2, 1, 2.0 / 32.0),
-            ],
-            DitherMode::Sierra3 => &[
-                (1, 0, 5.0 / 32.0), (2, 0, 3.0 / 32.0),
-                (-2, 1, 2.0 / 32.0), (-1, 1, 4.0 / 32.0), (0, 1, 5.0 / 32.0), (1, 1, 4.0 / 32.0), (2, 1, 2.0 / 32.0),
-                (-1, 2, 2.0 / 32.0), (0, 2, 3.0 / 32.0), (1, 2, 2.0 / 32.0),
-            ],
-            DitherMode::Sierra2 => &[
-                (1, 0, 4.0 / 16.0), (2, 0, 3.0 / 16.0),
-                (-2, 1, 1.0 / 16.0), (-1, 1, 2.0 / 16.0), (0, 1, 3.0 / 16.0), (1, 1, 2.0 / 16.0), (2, 1, 1.0 / 16.0),
-            ],
-            DitherMode::SierraLite => &[(1, 0, 2.0 / 4.0), (-1, 1, 1.0 / 4.0), (0, 1, 1.0 / 4.0)],
-            _ => &[],
-        };
-        let bayer_size = match mode {
-            DitherMode::Bayer2 => 2,
-            DitherMode::Bayer4 => 4,
-            DitherMode::Bayer8 => 8,
-            DitherMode::Bayer16 => 16,
-            _ => 0,
-        };
-        let bayer = if bayer_size > 0 { bayer_matrix(bayer_size) } else { Vec::new() };
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                let old = buf[idx];
-                let new = match mode {
-                    DitherMode::Bayer2 | DitherMode::Bayer4 | DitherMode::Bayer8 | DitherMode::Bayer16 => {
-                        let n = bayer_size as f32;
-                        let t = (bayer[y % bayer_size][x % bayer_size] as f32 / (n * n) - 0.5) * (255.0 / levels as f32);
-                        Self::quantize_pixel([old[0] + t, old[1] + t, old[2] + t], palette, levels)
-                    }
-                    DitherMode::Clustered => {
-                        // Ponto aglomerado: o limiar cresce com a distância ao centro da célula 8x8
-                        let dx = (x % 8) as f32 - 3.5;
-                        let dy = (y % 8) as f32 - 3.5;
-                        let dist = (dx * dx + dy * dy).sqrt() / 4.95;
-                        let t = (dist - 0.5) * (255.0 / levels as f32);
-                        Self::quantize_pixel([old[0] + t, old[1] + t, old[2] + t], palette, levels)
-                    }
-                    DitherMode::RandomNoise => {
-                        // Hash determinístico de (x, y). O hash é usize
-                        // (64 bits): máscara de 8 bits depois do shift,
-                        // senão `hh >> 24` passa de 255 e o limiar explode
-                        // (bug da v10: o modo devolvia tudo branco).
-                        let hh = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)) ^ 0x5bf03635).wrapping_mul(2246822519);
-                        let t = (((hh >> 24) & 0xFF) as f32 / 255.0 - 0.5) * (255.0 / levels as f32);
-                        Self::quantize_pixel([old[0] + t, old[1] + t, old[2] + t], palette, levels)
-                    }
-                    _ => Self::quantize_pixel(old, palette, levels),
-                };
-                out.put_pixel(x as u32, y as u32, Rgba([new[0].clamp(0.0, 255.0) as u8, new[1].clamp(0.0, 255.0) as u8, new[2].clamp(0.0, 255.0) as u8, src.get_pixel(x as u32, y as u32)[3]]));
-                let err = [old[0] - new[0], old[1] - new[1], old[2] - new[2]];
-                for (dx, dy, div) in kernel {
-                    let (nx, ny) = (x as isize + dx, y as isize + dy);
-                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                        let nidx = ny as usize * w + nx as usize;
-                        for i in 0..3 {
-                            buf[nidx][i] += err[i] * div;
-                        }
-                    }
-                }
-            }
-        }
+        let out = dither_image(&src, mode, palette, levels);
         self.set_active(out);
         self.status = format!("Dithering {} aplicado.", mode.name());
     }
@@ -3906,7 +4202,19 @@ impl PaintApp {
         self.transform_crop_rect = bbox;
         self.transform_rect = bbox;
         self.transform_active = true;
-        self.status = "Transformação livre: arraste para mover, puxe os cantos para redimensionar, Shift mantém a proporção, Enter confirma, Esc cancela.".to_string();
+        // Guias inteligentes (v12): candidatos de snap p/ o arraste.
+        self.refresh_snap_candidates();
+        self.smart_guides.clear();
+        // Camada de texto: transformar escala/distorce os pixels, e os
+        // dados do texto (tamanho/posição originais) não acompanham —
+        // ao confirmar, o texto é rasterizado (vira imagem fixa). Esc
+        // cancela e mantém o texto editável.
+        let is_text = self.layers.get(self.active_layer).map(|l| l.text.is_some()).unwrap_or(false);
+        self.status = if is_text {
+            "Transformação livre numa camada de TEXTO: ao confirmar (Enter), o texto será rasterizado. Esc cancela e mantém editável.".to_string()
+        } else {
+            "Transformação livre: arraste para mover, puxe os cantos para redimensionar, Shift mantém a proporção, Enter confirma, Esc cancela.".to_string()
+        };
     }
 
     fn apply_transform_rect(&mut self, rect: (i32, i32, i32, i32)) {
@@ -3956,8 +4264,18 @@ impl PaintApp {
         self.transform_base = None;
         self.transform_crop = None;
         self.transform_handle = None;
+        self.smart_guides.clear();
+        // Texto transformado vira imagem fixa: os dados do texto
+        // (tamanho/posição originais) não representam mais os pixels
+        // escalados — manter os dados faria a próxima edição destruir
+        // a transformação. O aviso aparece ao iniciar (Ctrl+T).
+        if self.layers.get(self.active_layer).map(|l| l.text.is_some()).unwrap_or(false) {
+            self.layers[self.active_layer].text = None;
+            self.status = "Transformação aplicada — o texto foi rasterizado (virou imagem fixa).".to_string();
+        } else {
+            self.status = "Transformação aplicada.".to_string();
+        }
         self.texture_dirty = true;
-        self.status = "Transformação aplicada.".to_string();
     }
 
     fn cancel_transform(&mut self) {
@@ -3968,6 +4286,7 @@ impl PaintApp {
         self.transform_active = false;
         self.transform_crop = None;
         self.transform_handle = None;
+        self.smart_guides.clear();
         self.texture_dirty = true;
         self.status = "Transformação cancelada.".to_string();
     }
@@ -4513,6 +4832,23 @@ impl PaintApp {
         self.texture_dirty = false;
     }
 
+    /// Reduz um RgbaImage p/ no máximo `max_side` px no lado maior
+    /// (nearest), p/ a prévia ao vivo do Glitch Lab (v12).
+    fn downscale_rgba(img: &RgbaImage, max_side: u32) -> RgbaImage {
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
+        let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
+        let mut out = RgbaImage::new(tw, th);
+        for y in 0..th {
+            for x in 0..tw {
+                let sx = ((x as f32 / scale) as u32).min(w - 1);
+                let sy = ((y as f32 / scale) as u32).min(h - 1);
+                out.put_pixel(x, y, *img.get_pixel(sx, sy));
+            }
+        }
+        out
+    }
+
     /// Reduz uma imagem p/ no máximo `max_side` px no lado maior
     /// (amostragem nearest — barato, pois itera só os pixels de saída).
     fn downscale_thumb(img: &RgbaImage, max_side: u32) -> egui::ColorImage {
@@ -4630,6 +4966,10 @@ impl PaintApp {
                 // lia pixels fora da tela e o app crashava (o bug do .jpg).
                 self.canvas = RgbaImage::new(rgba.width(), rgba.height());
                 self.dirty = false;
+                // Se a imagem tem algum pixel transparente, o documento
+                // passa a ter fundo transparente (v12) p/ o alfa
+                // sobreviver ao salvar (PNG) e aparecer o xadrez.
+                self.transparent_bg = rgba.pixels().any(|p| p[3] < 255);
                 self.layers = vec![Layer {
                     name: "Fundo".to_string(),
                     image: rgba,
@@ -4639,6 +4979,7 @@ impl PaintApp {
                     blend: BlendMode::Normal,
                     offset: (0, 0),
                     locked: false,
+                    text: None,
                 }];
                 self.active_layer = 0;
                 self.selection = None;
@@ -4691,6 +5032,7 @@ impl PaintApp {
             blend: BlendMode::Normal,
             offset: (0, 0),
             locked: false,
+            text: None,
         });
         self.active_layer = self.layers.len() - 1;
         self.texture_dirty = true;
@@ -4730,7 +5072,21 @@ impl PaintApp {
         };
         self.sync_canvas();
         if let Some(path) = path {
-            match self.canvas.save(&path) {
+            // JPG não tem alfa: achata com branco por baixo (v12). Os
+            // outros formatos (PNG, WebP...) guardam o alfa do flatten.
+            let is_jpeg = path
+                .extension()
+                .map(|e| {
+                    let s = e.to_string_lossy().to_lowercase();
+                    s == "jpg" || s == "jpeg"
+                })
+                .unwrap_or(false);
+            let img = if is_jpeg && self.transparent_bg {
+                Self::flatten_over_white(&self.canvas)
+            } else {
+                self.canvas.clone()
+            };
+            match img.save(&path) {
                 Ok(()) => {
                     self.file_path = Some(path.clone());
                     self.dirty = false;
@@ -4839,6 +5195,7 @@ impl PaintApp {
                 self.push_undo();
                 self.layers = layers;
                 self.active_layer = active.min(self.layers.len().saturating_sub(1));
+                self.fix_layer_selection();
                 self.canvas = RgbaImage::new(cw, ch);
                 self.sync_canvas();
                 self.texture_dirty = true;
@@ -4996,6 +5353,7 @@ impl PaintApp {
                 if let Ok((layers, active, cw, ch)) = Self::deserialize_project(&bytes) {
                     self.layers = layers;
                     self.active_layer = active.min(self.layers.len().saturating_sub(1));
+                    self.fix_layer_selection();
                     self.canvas = RgbaImage::new(cw, ch);
                     self.selection = None;
                     self.selection_img = None;
@@ -5075,6 +5433,40 @@ impl PaintApp {
             out.extend_from_slice(&(png.len() as u32).to_le_bytes());
             out.extend_from_slice(&png);
         }
+        // Seção opcional "TEXT" (v12): dados das camadas de texto vivas,
+        // p/ o texto continuar editável ao restaurar a versão. Fica no
+        // fim do arquivo, então leitores antigos (v10/v11) ignoram o
+        // resto sem quebrar.
+        let text_layers: Vec<(usize, &TextData)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.text.as_ref().map(|t| (i, t)))
+            .collect();
+        if !text_layers.is_empty() {
+            out.extend_from_slice(b"TEXT");
+            out.extend_from_slice(&(text_layers.len() as u32).to_le_bytes());
+            for (idx, t) in text_layers {
+                out.extend_from_slice(&(idx as u32).to_le_bytes());
+                let tb = t.text.as_bytes();
+                out.extend_from_slice(&(tb.len() as u32).to_le_bytes());
+                out.extend_from_slice(tb);
+                let fb = t.font.as_bytes();
+                out.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+                out.extend_from_slice(fb);
+                out.extend_from_slice(&t.size.to_le_bytes());
+                out.push(t.mode.to_u8());
+                out.extend_from_slice(&t.color);
+                out.push(match t.align {
+                    TextAlign::Left => 0,
+                    TextAlign::Center => 1,
+                    TextAlign::Right => 2,
+                    TextAlign::Justify => 3,
+                });
+                out.extend_from_slice(&t.pos.0.to_le_bytes());
+                out.extend_from_slice(&t.pos.1.to_le_bytes());
+            }
+        }
         Ok(out)
     }
 
@@ -5127,7 +5519,40 @@ impl PaintApp {
                 blend,
                 offset: (ox, oy),
                 locked,
+                text: None,
             });
+        }
+        // Seção "TEXT" (v12, opcional): restaura os dados das camadas
+        // de texto vivas. Arquivos sem a seção (v10/v11) continuam
+        // abrindo, com o texto como imagem fixa.
+        if cur + 4 <= bytes.len() && &bytes[cur..cur + 4] == b"TEXT" {
+            cur += 4;
+            let count = rd_u32(bytes, &mut cur)?;
+            if count > 512 {
+                return Err("arquivo .cgr com textos demais".into());
+            }
+            for _ in 0..count {
+                let idx = rd_u32(bytes, &mut cur)? as usize;
+                let tlen = rd_u32(bytes, &mut cur)? as usize;
+                let text = String::from_utf8_lossy(rd_bytes(bytes, &mut cur, tlen)?).to_string();
+                let flen = rd_u32(bytes, &mut cur)? as usize;
+                let font = String::from_utf8_lossy(rd_bytes(bytes, &mut cur, flen)?).to_string();
+                let size = rd_i32(bytes, &mut cur)?;
+                let mode = TextMode::from_u8(rd_bytes(bytes, &mut cur, 1)?[0]);
+                let color = rd_bytes(bytes, &mut cur, 4)?;
+                let color = [color[0], color[1], color[2], color[3]];
+                let align = match rd_bytes(bytes, &mut cur, 1)?[0] {
+                    1 => TextAlign::Center,
+                    2 => TextAlign::Right,
+                    3 => TextAlign::Justify,
+                    _ => TextAlign::Left,
+                };
+                let px = rd_i32(bytes, &mut cur)?;
+                let py = rd_i32(bytes, &mut cur)?;
+                if let Some(layer) = layers.get_mut(idx) {
+                    layer.text = Some(TextData { text, font, size, mode, color, align, pos: (px, py) });
+                }
+            }
         }
         if layers.is_empty() {
             return Err("arquivo .cgr sem camadas".into());
@@ -5166,11 +5591,21 @@ impl PaintApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // Atualizador novo deixado pelo updater (.new): o updater não
+    // consegue substituir o próprio .exe enquanto roda, então deixa o
+    // novo como `.new` e o app principal troca na próxima abertura (v12).
+    swap_pending_updater();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1024.0, 720.0])
+        .with_min_inner_size([640.0, 480.0])
+        .with_title("Sem título - cybergrunge");
+    // Ícone da janela/barra de tarefas (v12): a maior imagem PNG de
+    // dentro do assets/icon.ico (embutido no .exe).
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1024.0, 720.0])
-            .with_min_inner_size([640.0, 480.0])
-            .with_title("Sem título - cybergrunge"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -5178,6 +5613,72 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(PaintApp::default()))),
     )
+}
+
+/// Troca o atualizador novo (`.new`, deixado pelo updater) pelo
+/// atual, se houver um esperando (v12). Não falha se não houver.
+fn swap_pending_updater() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    for (new_name, old_name) in [
+        ("cybergrunge-updater.exe.new", "cybergrunge-updater.exe"),
+        ("cybergrunge-updater.new", "cybergrunge-updater"),
+    ] {
+        let new_path = dir.join(new_name);
+        if new_path.is_file() {
+            let _ = std::fs::rename(&new_path, dir.join(old_name));
+        }
+    }
+}
+
+/// Ícone do app (v12): as imagens dentro de um .ico são PNG (ou BMP);
+/// aqui lemos a maior imagem PNG do `assets/icon.ico` (embutido com
+/// include_bytes!) e devolvemos os pixels RGBA p/ o eframe usar na
+/// janela/barra de tarefas. Devolve None se o .ico não tiver PNG.
+fn ico_largest_png(ico: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    // (largura, altura, offset, tamanho) da maior imagem PNG.
+    let mut best: Option<(u32, u32, usize, usize)> = None;
+    for i in 0..count {
+        let e = 6 + i * 16;
+        if e + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[e] == 0 { 256 } else { ico[e] as u32 };
+        let h = if ico[e + 1] == 0 { 256 } else { ico[e + 1] as u32 };
+        let size = u32::from_le_bytes(ico[e + 8..e + 12].try_into().ok()?) as usize;
+        let off = u32::from_le_bytes(ico[e + 12..e + 16].try_into().ok()?) as usize;
+        if off + size > ico.len() || size < 8 {
+            continue;
+        }
+        // PNG: assinatura 89 50 4E 47.
+        if ico[off..off + 4] != [0x89, 0x50, 0x4E, 0x47] {
+            continue;
+        }
+        let area = w * h;
+        if best.map(|(bw, bh, _, _)| area > bw * bh).unwrap_or(true) {
+            best = Some((w, h, off, size));
+        }
+    }
+    let (w, h, off, size) = best?;
+    let img = image::load_from_memory_with_format(&ico[off..off + size], image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    if rgba.width() != w || rgba.height() != h {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let (w, h, rgba) = ico_largest_png(include_bytes!("../assets/icon.ico"))?;
+    Some(egui::IconData { rgba, width: w, height: h })
 }
 
 #[cfg(test)]
@@ -5217,7 +5718,7 @@ mod tests {
             DitherPalette::PaletaXP,
             DitherPalette::GameBoy,
         ] {
-            let q = PaintApp::quantize_pixel([200.0, 30.0, 130.0], pal, 4);
+            let q = quantize_pixel([200.0, 30.0, 130.0], pal, 4);
             assert!(q.iter().all(|v| (0.0..=255.0).contains(v)), "{:?} fora do range", pal);
         }
     }
@@ -5586,6 +6087,50 @@ mod tests_v7 {
         ];
         app.active_layer = 1;
         app
+    }
+
+    #[test]
+    fn app_icon_decodes_largest_png() {
+        // O assets/icon.ico tem 7 imagens PNG (16–256 px); a janela usa
+        // a maior (256x256).
+        let ico = include_bytes!("../assets/icon.ico");
+        assert!(ico.len() > 1000);
+        let (w, h, rgba) = ico_largest_png(ico).expect("o .ico tem que ter uma imagem PNG");
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        assert!(rgba.chunks_exact(4).any(|p| p[3] > 0), "o ícone tem que ter pixels visíveis");
+        assert!(load_app_icon().is_some());
+        // Lixo não é .ico.
+        assert!(ico_largest_png(b"nem .ico").is_none());
+        assert!(ico_largest_png(&[]).is_none());
+    }
+
+    #[test]
+    fn flatten_preserves_alpha_with_transparent_background() {
+        // Fundo transparente (v12): o flatten preserva o alfa — o
+        // fundo fica transparente de verdade e o pixel semi-transparente
+        // mantém o alfa. Com fundo opaco (padrão), tudo vira opaco.
+        let mut app = PaintApp::default();
+        app.canvas = RgbaImage::new(4, 4);
+        app.layers = vec![
+            Layer::new("Fundo", 4, 4, None),
+            Layer::new("Topo", 4, 4, None),
+        ];
+        app.active_layer = 1;
+        app.layers[1].image.put_pixel(1, 1, Rgba([255, 0, 0, 128]));
+        app.transparent_bg = true;
+        let flat = app.flatten();
+        assert_eq!(flat.get_pixel(0, 0)[3], 0, "fundo transparente fica transparente no flatten");
+        assert_eq!(flat.get_pixel(1, 1)[3], 128);
+        assert_eq!(flat.get_pixel(1, 1)[0], 255);
+        app.transparent_bg = false;
+        let flat2 = app.flatten();
+        assert_eq!(*flat2.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        assert_eq!(flat2.get_pixel(1, 1)[3], 255);
+        // Achatar p/ JPG: branco por baixo, tudo opaco.
+        let jpg = PaintApp::flatten_over_white(&flat);
+        assert_eq!(*jpg.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        assert_eq!(*jpg.get_pixel(1, 1), Rgba([255, 127, 127, 255]));
     }
 
     #[test]
@@ -6115,6 +6660,7 @@ mod tests_v11 {
             blend: BlendMode::Normal,
             offset: (0, 0),
             locked: false,
+            text: None,
         }];
         app.canvas = RgbaImage::new(4, 4);
         app.active_layer = 0;
@@ -6150,7 +6696,7 @@ mod tests_v11 {
             (DitherPalette::Ansi, [170.0, 0.0, 170.0]),
         ];
         for (pal, want) in golden {
-            let got = PaintApp::quantize_pixel([200.0, 30.0, 130.0], pal, 4);
+            let got = quantize_pixel([200.0, 30.0, 130.0], pal, 4);
             assert_eq!(got, want, "paleta {:?}", pal);
         }
     }

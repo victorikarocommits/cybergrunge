@@ -3,6 +3,7 @@
 
 use crate::*;
 use crate::shortcuts::{key_name, Binding, ShortcutAction, ShortcutMap};
+use crate::smart_guides::{snap_rect, SnapEdge};
 use crate::themes::Theme;
 use eframe::egui::{self, Color32};
 use image::{Rgba, RgbaImage};
@@ -115,6 +116,16 @@ impl eframe::App for PaintApp {
             self.push_undo();
             self.apply_adjustment(Adjustment::Desaturate, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
             self.status = "Dessaturado.".to_string();
+        }
+        // Guias inteligentes (v12): Ctrl+; liga/desliga guias e snap.
+        if self.config.shortcuts.pressed(ctx, ShortcutAction::SmartGuides) {
+            self.config.smart_guides = !self.config.smart_guides;
+            self.config.save();
+            self.status = if self.config.smart_guides {
+                "Guias inteligentes ligadas (Ctrl+; desliga).".to_string()
+            } else {
+                "Guias inteligentes desligadas (Ctrl+; liga).".to_string()
+            };
         }
         // --- Ctrl+C / Ctrl+V: o egui-winit ENGole esses atalhos ---
         // Ele transforma Ctrl+C em Event::Copy e Ctrl+V em Event::Paste e
@@ -275,6 +286,27 @@ impl eframe::App for PaintApp {
                         ui.close();
                     }
                     ui.separator();
+                    // Guias inteligentes (v12): snap ao centro/bordas do
+                    // canvas e das outras camadas enquanto arrasta.
+                    if ui
+                        .checkbox(
+                            &mut self.config.smart_guides,
+                            format!(
+                                "Guias inteligentes  {}",
+                                self.config.shortcuts.get(ShortcutAction::SmartGuides).display()
+                            ),
+                        )
+                        .on_hover_text("Mostra linhas-guia e trava (snap) a camada ao centro e às bordas do canvas e das outras camadas.")
+                        .changed()
+                    {
+                        self.config.save();
+                        self.status = if self.config.smart_guides {
+                            "Guias inteligentes ligadas.".to_string()
+                        } else {
+                            "Guias inteligentes desligadas.".to_string()
+                        };
+                    }
+                    ui.separator();
                     ui.menu_button("🎨  Tema", |ui| {
                         for t in Theme::all() {
                             let label = if self.config.theme == t {
@@ -308,6 +340,9 @@ impl eframe::App for PaintApp {
                     if ui.checkbox(&mut self.config.layers_floating, "Painel de camadas flutuante").changed() {
                         self.config.save();
                     }
+                    if ui.checkbox(&mut self.config.align_panel_open, "Painel Alinhamento").changed() {
+                        self.config.save();
+                    }
                     ui.separator();
                     if ui.button("↺  Redefinir layout").clicked() {
                         self.config.reset_layout();
@@ -329,6 +364,16 @@ impl eframe::App for PaintApp {
                     }
                     if ui.button("↔  Transformação livre\tCtrl+T").clicked() {
                         self.start_transform();
+                        ui.close();
+                    }
+                    // Fundo transparente (v12): alterna entre transparente
+                    // (xadrez na tela, alfa preservado no PNG) e sólido.
+                    if ui
+                        .button(if self.transparent_bg { "✓  Fundo transparente" } else { "Fundo transparente" })
+                        .on_hover_text("Alterna o fundo da tela entre transparente e branco. Com fundo transparente, o PNG salvo mantém as áreas transparentes; o JPG achata com branco por baixo.")
+                        .clicked()
+                    {
+                        self.toggle_transparent_bg();
                         ui.close();
                     }
                     if ui.button("🔄  Inverter horizontal").clicked() {
@@ -760,6 +805,24 @@ impl eframe::App for PaintApp {
                         ui.close();
                     }
                     ui.separator();
+                    // Texto editável (v12): editar reabre o diálogo; só
+                    // rasterizar vira imagem fixa.
+                    let is_text_layer = self.layers.get(self.active_layer).map(|l| l.text.is_some()).unwrap_or(false);
+                    if ui.add_enabled(is_text_layer, egui::Button::new("✎  Editar texto da camada")).clicked() {
+                        self.edit_active_text_layer();
+                        ui.close();
+                    }
+                    if ui.add_enabled(is_text_layer, egui::Button::new("Rasterizar camada de texto")).clicked() {
+                        self.rasterize_text_layer();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("⇄  Alinhamento...").on_hover_text("Abre o painel Alinhamento (Janela > Alinhamento).").clicked() {
+                        self.config.align_panel_open = true;
+                        self.config.save();
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("↑  Mover camada para cima").clicked() {
                         self.move_layer(true);
                         ui.close();
@@ -1048,6 +1111,69 @@ impl eframe::App for PaintApp {
             }
         }
 
+        // --- Painel Alinhamento (v12, estilo Photoshop) ---
+        // Alinha a camada ativa (ou as selecionadas com Ctrl+clique)
+        // em relação à tela ou à seleção; distribui com 3+ camadas.
+        if self.config.align_panel_open {
+            egui::Window::new("Alinhamento")
+                .collapsible(true)
+                .resizable(true)
+                .default_size([240.0, 260.0])
+                .show(ctx, |ui| {
+                    let targets = self.align_targets();
+                    ui.label(format!(
+                        "{} camada(s) selecionada(s) — Ctrl+clique no painel de camadas p/ somar.",
+                        targets.len()
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.label("Alinhar a:");
+                        egui::ComboBox::from_id_salt("align_target")
+                            .selected_text(self.align_target.name())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.align_target, AlignTarget::Canvas, "Tela");
+                                ui.selectable_value(&mut self.align_target, AlignTarget::Selection, "Seleção");
+                            });
+                    });
+                    if self.align_target == AlignTarget::Selection && self.selection.is_none() {
+                        ui.colored_label(Color32::from_rgb(0xFF, 0x71, 0xCE), "Sem seleção ativa — faça uma seleção retangular primeiro.");
+                    }
+                    ui.separator();
+                    ui.label("Alinhar:");
+                    ui.horizontal(|ui| {
+                        if ui.button("⬅ Esquerda").on_hover_text("Alinha a borda esquerda").clicked() {
+                            self.align_layers(AlignEdge::Left, self.align_target);
+                        }
+                        if ui.button("↔ Centro H").on_hover_text("Alinha o centro horizontal").clicked() {
+                            self.align_layers(AlignEdge::CenterH, self.align_target);
+                        }
+                        if ui.button("➡ Direita").on_hover_text("Alinha a borda direita").clicked() {
+                            self.align_layers(AlignEdge::Right, self.align_target);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("⬆ Topo").on_hover_text("Alinha a borda de cima").clicked() {
+                            self.align_layers(AlignEdge::Top, self.align_target);
+                        }
+                        if ui.button("↕ Centro V").on_hover_text("Alinha o centro vertical").clicked() {
+                            self.align_layers(AlignEdge::CenterV, self.align_target);
+                        }
+                        if ui.button("⬇ Embaixo").on_hover_text("Alinha a borda de baixo").clicked() {
+                            self.align_layers(AlignEdge::Bottom, self.align_target);
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Distribuir (3+ camadas):");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(targets.len() >= 3, egui::Button::new("⇄ Horizontal")).on_hover_text("Espaçamento igual na horizontal").clicked() {
+                            self.distribute_layers(true);
+                        }
+                        if ui.add_enabled(targets.len() >= 3, egui::Button::new("⇅ Vertical")).on_hover_text("Espaçamento igual na vertical").clicked() {
+                            self.distribute_layers(false);
+                        }
+                    });
+                });
+        }
+
         egui::TopBottomPanel::bottom("palette_status")
             .frame(egui::Frame::new().fill(Color32::from_rgb(0x30, 0x30, 0x30)))
             .show(ctx, |ui| {
@@ -1110,6 +1236,30 @@ impl eframe::App for PaintApp {
                     })
                     .inner;
                 if let Some(id) = tex_id {
+                    // Xadrez de transparência (v12): desenhado ATRÁS da
+                    // imagem, só na exibição — não entra no arquivo salvo.
+                    // Onde a imagem é opaca ele fica coberto; onde é
+                    // transparente, aparece através do alfa.
+                    if self.transparent_bg {
+                        let cell = 16.0_f32;
+                        let light = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+                        let dark = Color32::from_rgb(0x99, 0x99, 0x99);
+                        let cols = (rect.width() / cell).ceil() as i32;
+                        let rows = (rect.height() / cell).ceil() as i32;
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                let color = if (r + c) % 2 == 0 { light } else { dark };
+                                let cell_rect = egui::Rect::from_min_size(
+                                    egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell),
+                                    egui::vec2(
+                                        cell.min(rect.max.x - (rect.min.x + c as f32 * cell)),
+                                        cell.min(rect.max.y - (rect.min.y + r as f32 * cell)),
+                                    ),
+                                );
+                                ui.painter().rect_filled(cell_rect, 0.0, color);
+                            }
+                        }
+                    }
                     ui.painter().image(
                         id,
                         rect,
@@ -1143,6 +1293,27 @@ impl eframe::App for PaintApp {
                                 ui.painter().rect_filled(hr, 1.0, Color32::WHITE);
                                 ui.painter().rect_stroke(hr, 1.0, egui::Stroke::new(1.0_f32, cyan), egui::StrokeKind::Middle);
                             }
+                        }
+                    }
+                }
+
+                // --- Guias inteligentes (v12): linhas magenta atravessando
+                // a tela na posição do alinhamento, só enquanto arrasta.
+                if !self.smart_guides.is_empty() {
+                    let magenta = Color32::from_rgb(0xFF, 0x00, 0xE5);
+                    for g in &self.smart_guides {
+                        if g.vertical {
+                            let x = rect.min.x + g.pos as f32 * self.zoom;
+                            ui.painter().line_segment(
+                                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+                                egui::Stroke::new(1.5_f32, magenta),
+                            );
+                        } else {
+                            let y = rect.min.y + g.pos as f32 * self.zoom;
+                            ui.painter().line_segment(
+                                [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+                                egui::Stroke::new(1.5_f32, magenta),
+                            );
                         }
                     }
                 }
@@ -1332,6 +1503,61 @@ impl eframe::App for PaintApp {
                                     }
                                 }
                             }
+                            // Guias inteligentes (v12): trava as bordas que
+                            // a alça move no centro/bordas do canvas e das
+                            // outras camadas. Com Shift (manter proporção),
+                            // o snap é ignorado p/ não brigar com a proporção.
+                            if self.config.smart_guides && !shift {
+                                let (x_edges, y_edges): (&[SnapEdge], &[SnapEdge]) = match handle {
+                                    TransformHandle::Move => (
+                                        &[SnapEdge::Min, SnapEdge::Center, SnapEdge::Max],
+                                        &[SnapEdge::Min, SnapEdge::Center, SnapEdge::Max],
+                                    ),
+                                    TransformHandle::E => (&[SnapEdge::Max], &[]),
+                                    TransformHandle::W => (&[SnapEdge::Min], &[]),
+                                    TransformHandle::N => (&[], &[SnapEdge::Min]),
+                                    TransformHandle::S => (&[], &[SnapEdge::Max]),
+                                    TransformHandle::NE => (&[SnapEdge::Max], &[SnapEdge::Min]),
+                                    TransformHandle::NW => (&[SnapEdge::Min], &[SnapEdge::Min]),
+                                    TransformHandle::SE => (&[SnapEdge::Max], &[SnapEdge::Max]),
+                                    TransformHandle::SW => (&[SnapEdge::Min], &[SnapEdge::Max]),
+                                };
+                                let res = snap_rect(
+                                    (rx0, ry0, rx1, ry1),
+                                    &self.snap_candidates_x,
+                                    &self.snap_candidates_y,
+                                    self.snap_threshold(),
+                                    x_edges,
+                                    y_edges,
+                                );
+                                // O snap move só a borda arrastada (ou o
+                                // retângulo inteiro, na alça Mover).
+                                if res.dx != 0 {
+                                    match handle {
+                                        TransformHandle::E | TransformHandle::NE | TransformHandle::SE => rx1 += res.dx,
+                                        TransformHandle::W | TransformHandle::NW | TransformHandle::SW => rx0 += res.dx,
+                                        TransformHandle::Move => {
+                                            rx0 += res.dx;
+                                            rx1 += res.dx;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if res.dy != 0 {
+                                    match handle {
+                                        TransformHandle::S | TransformHandle::SE | TransformHandle::SW => ry1 += res.dy,
+                                        TransformHandle::N | TransformHandle::NE | TransformHandle::NW => ry0 += res.dy,
+                                        TransformHandle::Move => {
+                                            ry0 += res.dy;
+                                            ry1 += res.dy;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                self.smart_guides = res.guides;
+                            } else {
+                                self.smart_guides.clear();
+                            }
                             // Sem limite da tela: o retângulo pode sair da
                             // moldura (parte da imagem fora da tela) — era
                             // esse clamp que impedia redimensionar/mover
@@ -1359,6 +1585,7 @@ impl eframe::App for PaintApp {
                     }
                     if response.drag_stopped() {
                         self.transform_handle = None;
+                        self.smart_guides.clear();
                     }
                 }
 
@@ -1389,6 +1616,10 @@ impl eframe::App for PaintApp {
                                 self.push_undo();
                                 self.drag_snapshot = Some(self.layers.clone());
                                 self.move_last = Some((x, y));
+                                // Guias inteligentes (v12): candidatos de
+                                // snap p/ este arraste (canvas + outras camadas).
+                                self.refresh_snap_candidates();
+                                self.smart_guides.clear();
                             }
                             Tool::Lasso => {
                                 self.lasso_path = vec![(x, y)];
@@ -1485,7 +1716,7 @@ impl eframe::App for PaintApp {
                                 match self.tool {
                                     Tool::Pencil => self.stamp(x, y, 1, rgba(self.fg)),
                                     Tool::Brush => self.stamp(x, y, self.brush_size, rgba(self.fg)),
-                                    Tool::Eraser => self.stamp(x, y, self.brush_size * 2, rgba(self.bg)),
+                                    Tool::Eraser => self.stamp(x, y, self.brush_size * 2, self.eraser_color()),
                                     Tool::Glitch => self.glitch_stamp(x, y, rgba(self.fg)),
                                     _ => {}
                                 }
@@ -1516,7 +1747,7 @@ impl eframe::App for PaintApp {
                             }
                             Tool::Eraser => {
                                 if let Some((lx, ly)) = self.last_pos {
-                                    self.draw_line(lx, ly, x, y, self.brush_size * 2, rgba(self.bg));
+                                    self.draw_line(lx, ly, x, y, self.brush_size * 2, self.eraser_color());
                                 }
                                 self.last_pos = Some((x, y));
                                 self.texture_dirty = true;
@@ -1598,7 +1829,34 @@ impl eframe::App for PaintApp {
                             }
                             Tool::Move => {
                                 if let Some((lx, ly)) = self.move_last {
-                                    self.shift_active_layer(x - lx, y - ly);
+                                    let (mut dx, mut dy) = (x - lx, y - ly);
+                                    // Guias inteligentes (v12): trava a bbox
+                                    // do conteúdo no centro/bordas do canvas
+                                    // e das outras camadas (limiar de 8 px de
+                                    // tela). A bbox é do quadro anterior, mas
+                                    // o arraste é incremental, então somar o
+                                    // delta nela dá a posição nova.
+                                    self.smart_guides.clear();
+                                    if self.config.smart_guides && !self.layers.is_empty() {
+                                        let locked = self.layers[self.active_layer.min(self.layers.len() - 1)].locked;
+                                        if !locked {
+                                            if let Some((bx0, by0, bx1, by1)) = self.active_layer_bbox {
+                                                let rect = (bx0 + dx, by0 + dy, bx1 + dx + 1, by1 + dy + 1);
+                                                let res = snap_rect(
+                                                    rect,
+                                                    &self.snap_candidates_x,
+                                                    &self.snap_candidates_y,
+                                                    self.snap_threshold(),
+                                                    &[SnapEdge::Min, SnapEdge::Center, SnapEdge::Max],
+                                                    &[SnapEdge::Min, SnapEdge::Center, SnapEdge::Max],
+                                                );
+                                                dx += res.dx;
+                                                dy += res.dy;
+                                                self.smart_guides = res.guides;
+                                            }
+                                        }
+                                    }
+                                    self.shift_active_layer(dx, dy);
                                     self.move_last = Some((x, y));
                                 }
                             }
@@ -1729,6 +1987,7 @@ impl eframe::App for PaintApp {
                         Tool::Move => {
                             self.move_last = None;
                             self.drag_snapshot = None;
+                            self.smart_guides.clear();
                         }
                         Tool::Smudge => {
                             self.smudge_color = None;
@@ -1836,7 +2095,7 @@ impl eframe::App for PaintApp {
                             }
                             Tool::Eraser => {
                                 self.push_undo();
-                                self.stamp(x, y, self.brush_size * 2, rgba(self.bg));
+                                self.stamp(x, y, self.brush_size * 2, self.eraser_color());
                                 self.texture_dirty = true;
                             }
                             Tool::RgbSplitBrush => {
@@ -1958,6 +2217,8 @@ impl eframe::App for PaintApp {
                             Tool::Text | Tool::VerticalText => {
                                 self.text_pos = (x, y);
                                 self.load_system_fonts();
+                                // Texto novo (não edição): limpa o alvo.
+                                self.editing_text_layer = None;
                                 match self.tool {
                                     Tool::Text => {
                                         if self.text_mode == TextMode::Vertical {
@@ -2088,8 +2349,12 @@ impl eframe::App for PaintApp {
         }
 
         // --- Janela de texto ---
+        // Camada de texto editável (v12): aplicar cria uma camada de
+        // texto viva (ou edita a existente); o texto só vira imagem
+        // fixa quando o usuário rasteriza a camada.
         if self.show_text_dialog {
-            egui::Window::new("Texto — digite e aplique")
+            let editing = self.editing_text_layer.is_some();
+            egui::Window::new(if editing { "Texto — editar camada" } else { "Texto — digite e aplique" })
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -2101,7 +2366,8 @@ impl eframe::App for PaintApp {
                             .width(180.0)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.text_font, "Pixel (3×5)".to_string(), "Pixel (3×5)");
-                                for (name, _) in &self.fonts {
+                                for f in &self.fonts {
+                                    let name = f.name.clone();
                                     ui.selectable_value(&mut self.text_font, name.clone(), name);
                                 }
                             });
@@ -2111,17 +2377,94 @@ impl eframe::App for PaintApp {
                     } else {
                         ui.label(format!("{} fontes do sistema. Tamanho = nº × 8 px.", self.fonts.len()));
                     }
-                    ui.text_edit_singleline(&mut self.text_input);
+                    // Prévia do nome da fonte renderizado na própria fonte.
+                    {
+                        let font_name = self.text_font.clone();
+                        let key = format!("font|{}", font_name);
+                        if self.font_preview_key != key {
+                            let img = self.render_text_line(&font_name, 2, Rgba([255, 255, 255, 255]), &font_name);
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width() as usize, img.height() as usize],
+                                img.as_raw(),
+                            );
+                            self.font_preview_tex = Some(ctx.load_texture("font_preview", color_img, egui::TextureOptions::NEAREST));
+                            self.font_preview_key = key;
+                        }
+                        if let Some(tex) = &self.font_preview_tex {
+                            let (w, h) = (tex.size()[0] as f32, tex.size()[1] as f32);
+                            let scale = (320.0 / w).min(1.0);
+                            ui.image((tex.id(), egui::vec2(w * scale, h * scale)));
+                        }
+                    }
+                    // Alinhamento dentro da caixa de texto (v12).
+                    ui.horizontal(|ui| {
+                        ui.label("Alinhamento:");
+                        for a in TextAlign::all() {
+                            let label = match a {
+                                TextAlign::Left => "⬅ Esquerda",
+                                TextAlign::Center => "↔ Centro",
+                                TextAlign::Right => "➡ Direita",
+                                TextAlign::Justify => "☰ Justificado",
+                            };
+                            if ui.selectable_label(self.text_align == a, label).clicked() {
+                                self.text_align = a;
+                            }
+                        }
+                    });
+                    ui.add(egui::TextEdit::multiline(&mut self.text_input).desired_rows(3).desired_width(320.0));
                     ui.add(egui::Slider::new(&mut self.text_size, 1..=8).text("Tamanho"));
                     ui.horizontal(|ui| {
+                        ui.label("Cor do texto (cor 1):");
+                        ui.color_edit_button_srgba(&mut self.fg);
+                    });
+                    // Prévia ao vivo do texto (fonte + tamanho + estilo +
+                    // alinhamento + cor), atualizada quando algo muda.
+                    if !self.text_input.is_empty() {
+                        let (txt, font) = (self.text_input.clone(), self.text_font.clone());
+                        let (size, mode, align, fg) = (self.text_size, self.text_mode, self.text_align, rgba(self.fg));
+                        let key = format!("text|{}|{}|{}|{:?}|{:?}|{:?}", txt, font, size, mode, fg, align);
+                        if self.text_preview_key != key {
+                            let img = self.render_text_block_image(&txt, size, fg, mode, align, &font);
+                            let color_img = if img.width() > 320 || img.height() > 120 {
+                                Self::downscale_thumb(&img, 320)
+                            } else {
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [img.width() as usize, img.height() as usize],
+                                    img.as_raw(),
+                                )
+                            };
+                            self.text_preview_tex = Some(ctx.load_texture("text_preview", color_img, egui::TextureOptions::NEAREST));
+                            self.text_preview_key = key;
+                        }
+                        if let Some(tex) = &self.text_preview_tex {
+                            let (w, h) = (tex.size()[0] as f32, tex.size()[1] as f32);
+                            ui.image((tex.id(), egui::vec2(w, h)));
+                        }
+                    }
+                    ui.horizontal(|ui| {
                         if ui.button("✔  Aplicar texto").clicked() {
+                            let data = TextData::new(
+                                &self.text_input,
+                                &self.text_font,
+                                self.text_size,
+                                self.text_mode,
+                                rgba(self.fg).0,
+                                self.text_align,
+                                self.text_pos,
+                            );
                             self.push_undo();
-                            let (pos, txt, size, mode) = (self.text_pos, self.text_input.clone(), self.text_size, self.text_mode);
-                            self.draw_text_mode(pos.0, pos.1, &txt, size, mode);
+                            if let Some(idx) = self.editing_text_layer {
+                                self.apply_text_layer(idx, &data);
+                                self.editing_text_layer = None;
+                                self.status = "Texto editado (a camada continua editável).".to_string();
+                            } else {
+                                self.create_text_layer(&data);
+                            }
                             self.show_text_dialog = false;
                             self.texture_dirty = true;
                         }
                         if ui.button("Cancelar").clicked() {
+                            self.editing_text_layer = None;
                             self.show_text_dialog = false;
                         }
                     });
@@ -2257,7 +2600,7 @@ impl eframe::App for PaintApp {
                         "Saiu a versão v{} no GitHub (esta é a v{}).",
                         remote, APP_VERSION
                     ));
-                    ui.label("O .exe não consegue se substituir sozinho enquanto está rodando, então baixa a nova versão e troca o arquivo com o programa fechado.");
+                    ui.label("O app vai fechar e abrir o atualizador, que baixa o código novo, recompila com cargo, instala a nova versão e abre o app de novo — sem você precisar abrir o cmd. O .exe antigo fica guardado como backup até a atualização dar certo.");
                     // Verificação de integridade (v11): o hash vem do
                     // SHA256SUMS publicado no repo junto com a versão.
                     if let Some(hash) = &self.update_sha256 {
@@ -2287,12 +2630,44 @@ impl eframe::App for PaintApp {
                         ui.label(format!("⚠ Não foi possível verificar a integridade: {}. Baixe só do GitHub oficial.", err));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Baixar nova versão").clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(UPDATE_RELEASES_URL));
+                        if ui.button("⬆  Atualizar agora").on_hover_text("Fecha o app e abre o atualizador, que baixa, compila e instala a nova versão sozinho.").clicked() {
                             self.show_update = false;
+                            if self.dirty {
+                                self.show_save_before_update = true;
+                            } else {
+                                self.launch_updater_and_quit();
+                            }
                         }
                         if ui.button("Depois").clicked() {
                             self.show_update = false;
+                        }
+                    });
+                });
+        }
+
+        // --- Salvar antes de atualizar (v12) ---
+        if self.show_save_before_update {
+            egui::Window::new("Salvar antes de atualizar?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Você tem alterações não salvas. Quer salvar antes de atualizar?");
+                    ui.horizontal(|ui| {
+                        if ui.button("💾  Salvar e atualizar").clicked() {
+                            self.show_save_before_update = false;
+                            self.save_file(false);
+                            // Se o diálogo de salvar foi cancelado, o
+                            // backup automático guarda o trabalho.
+                            self.do_autosave();
+                            self.launch_updater_and_quit();
+                        }
+                        if ui.button("Atualizar sem salvar").clicked() {
+                            self.show_save_before_update = false;
+                            self.do_autosave();
+                            self.launch_updater_and_quit();
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            self.show_save_before_update = false;
                         }
                     });
                 });
@@ -2520,6 +2895,10 @@ impl eframe::App for PaintApp {
                             self.new_bg = Color32::from_rgb(236, 233, 216);
                         }
                     });
+                    // Fundo transparente (v12): começa vazio; o xadrez
+                    // aparece na tela e o PNG salvo mantém a transparência.
+                    ui.checkbox(&mut self.new_transparent, "Fundo transparente")
+                        .on_hover_text("O fundo começa vazio (transparente) em vez de uma cor. A tela mostra xadrez onde é transparente e o PNG salvo mantém a transparência.");
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("✅  Criar").clicked() {
@@ -2534,7 +2913,12 @@ impl eframe::App for PaintApp {
                 });
         }
 
-        // --- Janela Glitch Lab (com rolagem: cabe em qualquer tela) ---
+        // --- Janela Glitch Lab (v12: reorganizada por categoria) ---
+        // Ordem lógica: 1 Dithering/paleta (com prévia ao vivo), 2 Efeitos
+        // clássicos, 3 Distorção, 4 Cor e canais, 5 Só visual. Cada botão
+        // aplica na hora na camada ativa (Ctrl+Z desfaz); só o dithering
+        // tem prévia antes de aplicar. Nenhum efeito foi removido nem
+        // teve o parâmetro padrão mudado.
         if self.show_glitch {
             egui::Window::new("⚡ Glitch Lab — experimental (de propósito!)")
                 .collapsible(false)
@@ -2544,178 +2928,12 @@ impl eframe::App for PaintApp {
                 .show(ctx, |ui| {
                     ui.colored_label(
                         Color32::from_rgb(0xC4, 0x4A, 0xFF),
-                        "Tudo aqui é aplicado na camada ativa. Desfaça com Ctrl+Z.",
+                        "Cada botão aplica na hora na camada ativa (Ctrl+Z desfaz). O dithering mostra a prévia antes de aplicar.",
                     );
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                        ui.label("Intensidade dos efeitos:");
-                        ui.add(egui::Slider::new(&mut self.glitch_rgb, 0..=40).text("RGB shift (px)"));
-                        ui.add(egui::Slider::new(&mut self.glitch_slices, 0..=60).text("Fatias (%)"));
-                        ui.add(egui::Slider::new(&mut self.glitch_noise, 0..=100).text("Ruído"));
-                        ui.add(egui::Slider::new(&mut self.glitch_blocks, 0..=30).text("Blocos"));
+                        // 1 · Dithering e paleta (primeiro, com prévia)
                         egui::CollapsingHeader::new(
-                            egui::RichText::new("⚡ Efeitos clássicos").color(Color32::from_rgb(0xC4, 0x4A, 0xFF)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("RGB Shift").clicked() {
-                                    self.push_undo();
-                                    let dx = self.glitch_rgb;
-                                    self.rgb_shift(dx);
-                                }
-                                if ui.button("Fatias").clicked() {
-                                    self.push_undo();
-                                    let a = self.glitch_slices;
-                                    self.slice_glitch(a);
-                                }
-                                if ui.button("Ruído").clicked() {
-                                    self.push_undo();
-                                    let a = self.glitch_noise;
-                                    self.add_noise(a);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Scanlines").clicked() {
-                                    self.push_undo();
-                                    self.scanlines_effect();
-                                }
-                                if ui.button("Onda").clicked() {
-                                    self.push_undo();
-                                    self.wave_effect(8);
-                                }
-                                if ui.button("Blocos").clicked() {
-                                    self.push_undo();
-                                    let n = self.glitch_blocks;
-                                    self.block_glitch(n);
-                                }
-                                if ui.button("Pixel Sort").clicked() {
-                                    self.push_undo();
-                                    self.pixel_sort();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("🎲 Glitch aleatório").clicked() {
-                                    self.push_undo();
-                                    self.random_glitch();
-                                }
-                                if ui.button("📼 VHS").clicked() {
-                                    self.push_undo();
-                                    self.vhs_effect();
-                                }
-                                if ui.button("Inverter").clicked() {
-                                    self.push_undo();
-                                    self.invert_active();
-                                }
-                                if ui.button("Corromper").clicked() {
-                                    self.push_undo();
-                                    self.corrupt_random();
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🌀 Distorções famosas").color(Color32::from_rgb(0x35, 0xDD, 0xEB)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Pixelar").clicked() {
-                                    self.push_undo();
-                                    self.pixelate(8);
-                                }
-                                if ui.button("Redemoinho").clicked() {
-                                    self.push_undo();
-                                    self.swirl(120.0);
-                                }
-                                if ui.button("Olho de peixe").clicked() {
-                                    self.push_undo();
-                                    self.fisheye(0.6);
-                                }
-                                if ui.button("Ondulação").clicked() {
-                                    self.push_undo();
-                                    self.ripple(10.0, 0.05);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Caleidoscópio").clicked() {
-                                    self.push_undo();
-                                    self.kaleidoscope();
-                                }
-                                if ui.button("Derreter 🫠").clicked() {
-                                    self.push_undo();
-                                    self.melt();
-                                }
-                                if ui.button("Eco / Rastros").clicked() {
-                                    self.push_undo();
-                                    self.echo_trails();
-                                }
-                                if ui.button("Aberração radial").clicked() {
-                                    self.push_undo();
-                                    self.radial_aberration();
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🤪 Glitch absurdo / bizarro").color(Color32::from_rgb(57, 255, 20)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("DATAMOSH").clicked() {
-                                    self.push_undo();
-                                    self.datamosh();
-                                }
-                                if ui.button("Barras glitch").clicked() {
-                                    self.push_undo();
-                                    self.glitch_bars();
-                                }
-                                if ui.button("Embaralhar linhas").clicked() {
-                                    self.push_undo();
-                                    self.shuffle_rows();
-                                }
-                                if ui.button("Ácido 🌈").clicked() {
-                                    self.push_undo();
-                                    self.acid_trip();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Matiz por linha").clicked() {
-                                    self.push_undo();
-                                    self.hue_shift_rows();
-                                }
-                                if ui.button("Trocar canais").clicked() {
-                                    self.push_undo();
-                                    self.channel_swap();
-                                }
-                                if ui.button("Solarizar").clicked() {
-                                    self.push_undo();
-                                    self.solarize(128);
-                                }
-                                if ui.button("Bordas (Sobel)").clicked() {
-                                    self.push_undo();
-                                    self.sobel_edge();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Relevo").clicked() {
-                                    self.push_undo();
-                                    self.emboss();
-                                }
-                                if ui.button("Meio-tom").clicked() {
-                                    self.push_undo();
-                                    self.halftone(6);
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("👁 Só visual (não grava na imagem)").color(Color32::from_rgb(255, 235, 0)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.checkbox(&mut self.show_scanlines, "Mostrar scanlines na tela");
-                            ui.checkbox(&mut self.live_glitch, "Glitch ao vivo na tela (animado)");
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🎨 Dithering").color(Color32::from_rgb(185, 103, 255)).strong(),
+                            egui::RichText::new("1 · Dithering e paleta").color(Color32::from_rgb(185, 103, 255)).strong(),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
@@ -2736,17 +2954,227 @@ impl eframe::App for PaintApp {
                                 });
                             }
                             ui.add(egui::Slider::new(&mut self.dither_levels, 2..=8).text("Níveis de cor"));
+                            // Prévia ao vivo: miniatura da camada ativa
+                            // ditherizada com as opções atuais. A chave
+                            // inclui uma amostra de 64 pixels, então a
+                            // prévia atualiza quando a camada muda.
+                            if let Some(layer) = self.layers.get(self.active_layer) {
+                                let mut sample: u64 = 0;
+                                let (lw, lh) = (layer.image.width().max(1), layer.image.height().max(1));
+                                for gy in 0..8 {
+                                    for gx in 0..8 {
+                                        let p = layer.image.get_pixel((gx * lw / 8).min(lw - 1), (gy * lh / 8).min(lh - 1));
+                                        sample = sample.wrapping_add(u32::from_le_bytes(p.0) as u64);
+                                    }
+                                }
+                                let key = format!("dither|{:?}|{:?}|{}|{}|{}", self.dither_mode, self.dither_palette, self.dither_levels, self.active_layer, sample);
+                                if self.dither_preview_key != key {
+                                    let small = Self::downscale_rgba(&layer.image, 320);
+                                    let d = dither_image(&small, self.dither_mode, self.dither_palette, self.dither_levels);
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                        [d.width() as usize, d.height() as usize],
+                                        d.as_raw(),
+                                    );
+                                    self.dither_preview_tex = Some(ctx.load_texture("dither_preview", color_img, egui::TextureOptions::NEAREST));
+                                    self.dither_preview_key = key;
+                                }
+                                ui.label("👁 Prévia ao vivo — o botão abaixo aplica de verdade:");
+                                if let Some(tex) = &self.dither_preview_tex {
+                                    let (w, h) = (tex.size()[0] as f32, tex.size()[1] as f32);
+                                    ui.image((tex.id(), egui::vec2(w, h)));
+                                }
+                            }
                             if ui.button("🎨  Aplicar dithering na camada ativa").clicked() {
                                 self.push_undo();
                                 let (m, pal, lv) = (self.dither_mode, self.dither_palette, self.dither_levels);
                                 self.apply_dither(m, pal, lv);
                             }
                         });
+                        // 2 · Efeitos clássicos (com intensidades)
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("2 · Efeitos clássicos").color(Color32::from_rgb(0xC4, 0x4A, 0xFF)).strong(),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label("Intensidade dos efeitos (usada pelos botões abaixo):");
+                            ui.add(egui::Slider::new(&mut self.glitch_rgb, 0..=40).text("RGB shift (px)"));
+                            ui.add(egui::Slider::new(&mut self.glitch_slices, 0..=60).text("Fatias (%)"));
+                            ui.add(egui::Slider::new(&mut self.glitch_noise, 0..=100).text("Ruído"));
+                            ui.add(egui::Slider::new(&mut self.glitch_blocks, 0..=30).text("Blocos"));
+                            ui.horizontal(|ui| {
+                                if ui.button("RGB Shift").on_hover_text("Desloca os canais vermelho e azul p/ os lados.").clicked() {
+                                    self.push_undo();
+                                    let dx = self.glitch_rgb;
+                                    self.rgb_shift(dx);
+                                }
+                                if ui.button("Fatias").on_hover_text("Corta a imagem em fatias horizontais e desloca algumas.").clicked() {
+                                    self.push_undo();
+                                    let a = self.glitch_slices;
+                                    self.slice_glitch(a);
+                                }
+                                if ui.button("Ruído").on_hover_text("Adiciona grão aleatório na camada.").clicked() {
+                                    self.push_undo();
+                                    let a = self.glitch_noise;
+                                    self.add_noise(a);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Scanlines").on_hover_text("Desenha linhas horizontais escuras, estilo CRT.").clicked() {
+                                    self.push_undo();
+                                    self.scanlines_effect();
+                                }
+                                if ui.button("Onda").on_hover_text("Ondula a imagem na horizontal.").clicked() {
+                                    self.push_undo();
+                                    self.wave_effect(8);
+                                }
+                                if ui.button("Blocos").on_hover_text("Embaralha blocos retangulares da imagem.").clicked() {
+                                    self.push_undo();
+                                    let n = self.glitch_blocks;
+                                    self.block_glitch(n);
+                                }
+                                if ui.button("Pixel Sort").on_hover_text("Ordena os pixels por brilho em cada linha.").clicked() {
+                                    self.push_undo();
+                                    self.pixel_sort();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("🎲 Glitch aleatório").on_hover_text("Aplica um efeito aleatório do Lab.").clicked() {
+                                    self.push_undo();
+                                    self.random_glitch();
+                                }
+                                if ui.button("📼 VHS").on_hover_text("Simula fita VHS: desfoque + ruído + shift.").clicked() {
+                                    self.push_undo();
+                                    self.vhs_effect();
+                                }
+                                if ui.button("Inverter").on_hover_text("Inverte as cores (negativo).").clicked() {
+                                    self.push_undo();
+                                    self.invert_active();
+                                }
+                                if ui.button("Corromper").on_hover_text("Troca pixels aleatórios de lugar.").clicked() {
+                                    self.push_undo();
+                                    self.corrupt_random();
+                                }
+                            });
+                        });
+                        // 3 · Distorção
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("3 · Distorção").color(Color32::from_rgb(0x35, 0xDD, 0xEB)).strong(),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Pixelar").on_hover_text("Agrupa os pixels em blocos grandes.").clicked() {
+                                    self.push_undo();
+                                    self.pixelate(8);
+                                }
+                                if ui.button("Redemoinho").on_hover_text("Gira a imagem em espiral a partir do centro.").clicked() {
+                                    self.push_undo();
+                                    self.swirl(120.0);
+                                }
+                                if ui.button("Olho de peixe").on_hover_text("Distorce como lente olho de peixe.").clicked() {
+                                    self.push_undo();
+                                    self.fisheye(0.6);
+                                }
+                                if ui.button("Ondulação").on_hover_text("Ondula a imagem como água.").clicked() {
+                                    self.push_undo();
+                                    self.ripple(10.0, 0.05);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Caleidoscópio").on_hover_text("Espelha a imagem em padrão de caleidoscópio.").clicked() {
+                                    self.push_undo();
+                                    self.kaleidoscope();
+                                }
+                                if ui.button("Derreter 🫠").on_hover_text("Derrete a imagem para baixo.").clicked() {
+                                    self.push_undo();
+                                    self.melt();
+                                }
+                                if ui.button("Eco / Rastros").on_hover_text("Deixa rastros fantasmas da imagem.").clicked() {
+                                    self.push_undo();
+                                    self.echo_trails();
+                                }
+                                if ui.button("Aberração radial").on_hover_text("Desloca as cores a partir do centro.").clicked() {
+                                    self.push_undo();
+                                    self.radial_aberration();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("DATAMOSH").on_hover_text("Simula compressão de vídeo corrompida.").clicked() {
+                                    self.push_undo();
+                                    self.datamosh();
+                                }
+                                if ui.button("Barras glitch").on_hover_text("Desenha barras coloridas de interferência.").clicked() {
+                                    self.push_undo();
+                                    self.glitch_bars();
+                                }
+                                if ui.button("Embaralhar linhas").on_hover_text("Embaralha as linhas horizontais.").clicked() {
+                                    self.push_undo();
+                                    self.shuffle_rows();
+                                }
+                            });
+                        });
+                        // 4 · Cor e canais
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("4 · Cor e canais").color(Color32::from_rgb(57, 255, 20)).strong(),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Ácido 🌈").on_hover_text("Cores psicodélicas: matiz girando por linha.").clicked() {
+                                    self.push_undo();
+                                    self.acid_trip();
+                                }
+                                if ui.button("Matiz por linha").on_hover_text("Muda o matiz de cada linha da imagem.").clicked() {
+                                    self.push_undo();
+                                    self.hue_shift_rows();
+                                }
+                                if ui.button("Trocar canais").on_hover_text("Troca os canais R, G e B entre si.").clicked() {
+                                    self.push_undo();
+                                    self.channel_swap();
+                                }
+                                if ui.button("Solarizar").on_hover_text("Inverte só os tons claros (efeito solarize).").clicked() {
+                                    self.push_undo();
+                                    self.solarize(128);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Bordas (Sobel)").on_hover_text("Detecta as bordas da imagem (filtro Sobel).").clicked() {
+                                    self.push_undo();
+                                    self.sobel_edge();
+                                }
+                                if ui.button("Relevo").on_hover_text("Efeito de relevo / emboss.").clicked() {
+                                    self.push_undo();
+                                    self.emboss();
+                                }
+                                if ui.button("Meio-tom").on_hover_text("Pontos de meio-tom estilo impressão.").clicked() {
+                                    self.push_undo();
+                                    self.halftone(6);
+                                }
+                            });
+                        });
+                        // 5 · Só visual (não grava na imagem)
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("5 · Só visual (não grava na imagem)").color(Color32::from_rgb(255, 235, 0)).strong(),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.checkbox(&mut self.show_scanlines, "Mostrar scanlines na tela");
+                            ui.checkbox(&mut self.live_glitch, "Glitch ao vivo na tela (animado)");
+                        });
                     });
                     ui.separator();
-                    if ui.button("Fechar Glitch Lab").clicked() {
-                        self.show_glitch = false;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("↺  Redefinir intensidades").on_hover_text("Volta RGB shift 8, fatias 12, ruído 25 e blocos 8 (os padrões).").clicked() {
+                            self.glitch_rgb = 8;
+                            self.glitch_slices = 12;
+                            self.glitch_noise = 25;
+                            self.glitch_blocks = 8;
+                            self.status = "Intensidades do Glitch Lab redefinidas.".to_string();
+                        }
+                        if ui.button("Fechar Glitch Lab").clicked() {
+                            self.show_glitch = false;
+                        }
+                    });
                 });
         }
 
@@ -3136,15 +3564,20 @@ desenha manchas.");
                                 continue;
                             }
                         }
-                        let (name, visible, is_active, blend) = (
+                        let (name, visible, is_active, blend, is_text) = (
                             self.layers[i].name.clone(),
                             self.layers[i].visible,
                             i == self.active_layer,
                             self.layers[i].blend,
+                            self.layers[i].text.is_some(),
                         );
+                        let is_selected = self.selected_layers.contains(&i);
                         let frame = egui::Frame::new()
                             .fill(if is_active {
                                 Color32::from_rgb(0x5A, 0x2A, 0x7A)
+                            } else if is_selected {
+                                // Selecionada (Ctrl+clique) mas não ativa.
+                                Color32::from_rgb(0x3A, 0x1E, 0x52)
                             } else {
                                 Color32::TRANSPARENT
                             })
@@ -3174,9 +3607,35 @@ desenha manchas.");
                                 } else {
                                     ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover()).1
                                 };
-                                if ui.selectable_label(is_active, &name).clicked() {
-                                    self.active_layer = i;
+                                let name_resp = ui.selectable_label(is_active || is_selected, &name);
+                                if name_resp.clicked() {
+                                    // Clique = só esta; Ctrl+clique = soma/
+                                    // tira da seleção (p/ o painel Alinhar).
+                                    let ctrl = ctx.input(|i| i.modifiers.ctrl);
+                                    if ctrl {
+                                        if self.selected_layers.contains(&i) {
+                                            self.selected_layers.retain(|&x| x != i);
+                                        } else {
+                                            self.selected_layers.push(i);
+                                        }
+                                        self.fix_layer_selection();
+                                    } else {
+                                        self.active_layer = i;
+                                        self.selected_layers = vec![i];
+                                        self.fix_layer_selection();
+                                    }
                                     self.status = format!("Camada ativa: {}.", name);
+                                }
+                                // Duplo clique numa camada de texto reabre o
+                                // diálogo p/ editar (texto continua editável).
+                                if name_resp.double_clicked() && is_text {
+                                    self.active_layer = i;
+                                    self.edit_active_text_layer();
+                                }
+                                // Marcador de camada de texto.
+                                if is_text {
+                                    ui.colored_label(Color32::from_rgb(0x35, 0xDD, 0xEB), "T")
+                                        .on_hover_text("Camada de texto — duplo clique p/ editar");
                                 }
                                 // Modo de sobreposição (só quando não é Normal, como no Photoshop)
                                 if blend != BlendMode::Normal {
@@ -3242,6 +3701,11 @@ desenha manchas.");
                         }
                         if ui.button("Achatar").clicked() {
                             self.flatten_layers();
+                        }
+                        // Editar texto (só p/ camada de texto).
+                        let is_text_layer = self.layers.get(self.active_layer).map(|l| l.text.is_some()).unwrap_or(false);
+                        if ui.add_enabled(is_text_layer, egui::Button::new("✎ Texto")).on_hover_text("Editar o texto da camada ativa").clicked() {
+                            self.edit_active_text_layer();
                         }
                     });
                     ui.separator();
