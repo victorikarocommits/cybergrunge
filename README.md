@@ -10,6 +10,42 @@ Photoshop, Glitch Lab e dithering.
 
 > O executável se chama `cybergrunge.exe` (antes era `mspaint-xp.exe`).
 
+## Novidades da v11
+
+- **Código quebrado em módulos:** o `main.rs` monolítico (10.002 linhas)
+  virou `src/` com módulos — `blend`, `dithering`, `tools`, `adjustments`,
+  `layers`, `versions`, `update`, `clipboard`, `config`, `shortcuts`,
+  `themes` e `ui`. Nada de comportamento mudou, só a organização.
+- **Temas (Exibir > Tema):** Cybergrunge (neon magenta/ciano), Photoshop
+  Clássico (o visual atual, padrão), Affinity Escuro e Claro. A escolha
+  fica salva e volta ao abrir o app.
+- **Painéis estilo Photoshop/Affinity (menu Janela):** barra de ferramentas
+  e painel de camadas redimensionáveis (arraste a borda), podem ser
+  ocultos ou flutuantes (janelas que dá p/ mover), e "Redefinir layout"
+  volta ao padrão. O painel de camadas ganhou as abas **Histórico**
+  (clique num estado para voltar a ele) e **Ajustes** (botões que abrem
+  os diálogos de ajuste).
+- **Atalhos customizáveis (Editar > Atalhos de teclado...):** clique num
+  atalho e pressione a nova combinação; fica salvo em
+  `cybergrunge-config.json` ao lado do executável.
+- **Autosave:** backup automático a cada 5 minutos e ao fechar, se houver
+  alterações não salvas (`<nome>.autosave.cgr` ao lado do arquivo). Ao
+  abrir, se o backup for mais novo que o arquivo, o app oferece
+  restaurar — sem nunca sobrescrever o seu arquivo sem confirmar.
+- **Presets de capa de álbum no Novo arquivo:** Capa de streaming
+  3000×3000, Post 1080×1080 e Capa de CD 1500×1500.
+- **Undo com limite de 30 estados** (era 25).
+- **Formato .cgr v2:** o snapshot de versões agora tem magic `CGR2` +
+  versão do formato; arquivos `.cgr` da v10 (`CGR1`) continuam abrindo.
+- **Update com verificação SHA256:** o aviso de atualização mostra o
+  hash esperado do artefato (do arquivo `SHA256SUMS` do repo) e dá p/
+  conferir o `.zip` baixado antes de trocar o `.exe`.
+- **Testes golden:** os 27 modos de sobreposição e os 15 modos de
+  dithering têm valores esperados gravados — se um efeito mudar de
+  resultado, o teste quebra. 63 testes no total.
+- **Bug corrigido:** o dithering "Ruído aleatório" devolvia a imagem
+  toda branca (o hash de ruído estourava em 64 bits).
+
 ## O que tem
 
 - **Interface (Photoshop clássico):** menus tradicionais no topo,
@@ -86,7 +122,7 @@ Photoshop, Glitch Lab e dithering.
   esquerdo, cor 2 com o botão direito)
 - **Formas:** contorno ou preenchidas, espessura de 1 a 20 px
 - **Seleção:** arraste para selecionar e arraste a seleção para mover
-- **Desfazer / Refazer:** `Ctrl+Z` / `Ctrl+Y` (até 25 passos, com camadas)
+- **Desfazer / Refazer:** `Ctrl+Z` / `Ctrl+Y` (até 30 passos, com camadas)
 - **Zoom:** 25% a 800% — com `Ctrl + scroll do mouse` ou no menu Exibir
 - **Imagem:** abrir, salvar, redimensionar, inverter horizontal/vertical
 - **Arquivos:** PNG, JPG, GIF, WebP, BMP, TIFF, TGA, QOI, PNM e DDS
@@ -126,13 +162,14 @@ Photoshop, Glitch Lab e dithering.
 `Arquivo → Novo...` (ou `Ctrl+N`) abre uma janela para definir o tamanho
 **antes** de criar: largura e altura em pixels (16 a 3000 px cada), com
 tamanhos prontos (640×480, 800×600, 1024×768, 1280×720, 1920×1080,
-512×512, 256×256) e escolha da cor de fundo.
+512×512, 256×256), **presets de capa de álbum** (Streaming 3000×3000,
+Post 1080×1080, CD 1500×1500) e escolha da cor de fundo.
 
 ## Camadas
 
 Painel à direita (e menu `Camadas`), igual ao do Photoshop:
 
-- **Abas Camadas / Canais:** Canais mostra RGB, Vermelho, Verde e Azul
+- **Abas Camadas / Canais / Histórico / Ajustes:** Canais mostra RGB, Vermelho, Verde e Azul
   com miniatura — clicar num canal mostra só ele na tela (prévia;
   salvar e copiar continuam em RGB)
 - **Filtro Tipo:** filtra a lista por Imagem, Ajuste, Texto, Forma ou
@@ -237,7 +274,7 @@ cargo build --release
 > ```
 > No Windows e no macOS não precisa de nada além do Rust.
 
-## Atualização automática (v10)
+## Atualização automática (v11)
 
 Ao abrir o `.exe`, o cybergrunge verifica duas coisas:
 
@@ -248,10 +285,17 @@ Ao abrir o `.exe`, o cybergrunge verifica duas coisas:
    `cybergrunge.exe` de `target/release`.
 2. **GitHub:** baixa o arquivo `VERSION` do repositório
    (`victorikarocommits/cybergrunge`) numa thread, sem travar a
-   abertura. Se a versão de lá for maior que a do `.exe`, aparece a
+   abertura, junto com o `SHA256SUMS` (hashes dos artefatos
+   publicados). Se a versão de lá for maior que a do `.exe`, aparece a
    janela "Atualização disponível" com o botão para baixar a nova
-   versão. Dá pra repetir a checagem em **Ajuda > Verificar
-   atualizações...**
+   versão — e o hash SHA256 esperado, para conferir o `.zip` baixado
+   com o botão "Verificar .zip baixado..." antes de trocar o `.exe`.
+   Se o `SHA256SUMS` não existir no repo, o aviso diz que não foi
+   possível verificar a integridade. Dá pra repetir a checagem em
+   **Ajuda > Verificar atualizações...**
+
+   Para publicar uma versão nova no repo, suba juntos: `VERSION`,
+   `SHA256SUMS` (com o hash do `.zip` da versão) e o código-fonte.
 
 Limite honesto: no Windows o `.exe` não consegue se substituir
 sozinho enquanto está rodando (o arquivo fica travado), então a
@@ -259,11 +303,18 @@ atualização é aviso + download, não troca automática. E o
 `VERSION` do GitHub só é lido sem login se o repositório for
 público.
 
-**Quando mudar o `main.rs`, suba a versão junto:** mude a constante
+**Quando mudar o código, suba a versão junto:** mude a constante
 `APP_VERSION` no `main.rs` e o número no arquivo `VERSION` na raiz
 — o teste `app_version_matches_version_file` quebra se divergirem.
+Depois gere o `SHA256SUMS` com o hash do zip da versão
+(`sha256sum cybergrunge-v11-windows.zip`).
 
 ## Atalhos
+
+Os atalhos são **customizáveis** em `Editar > Atalhos de teclado...` —
+clique num atalho e pressione a nova combinação. A lista abaixo é o
+padrão (igual ao da v10) e fica salva em `cybergrunge-config.json` ao
+lado do executável.
 
 | Atalho | Ação |
 |---|---|
@@ -291,13 +342,30 @@ público.
 ```
 mspaint-xp-rust/
 ├── Cargo.toml   # dependências: eframe, egui, image, rfd, arboard, windows-sys
+├── Cargo.lock
 ├── README.md
+├── VERSION      # versão do app (tem que andar junto com APP_VERSION)
+├── SHA256SUMS   # hashes dos artefatos publicados (p/ a verificação de update)
 └── src/
-    └── main.rs  # app inteiro: tela, ferramentas, camadas, glitch, dithering
+    ├── main.rs       # PaintApp (struct, lógica) + main() + testes
+    ├── ui.rs         # impl eframe::App: menus, painéis e diálogos
+    ├── blend.rs      # 27 modos de sobreposição + HSL
+    ├── dithering.rs  # 15 modos + 14 paletas de dithering
+    ├── tools.rs      # ferramentas, gradiente, formas, texto
+    ├── adjustments.rs# ajustes do menu Photoshop
+    ├── layers.rs     # Layer + LayerKind
+    ├── versions.rs   # controle de versões + formato .cgr
+    ├── update.rs     # checagem de atualização + SHA-256
+    ├── clipboard.rs  # área de transferência (incl. API do Windows)
+    ├── config.rs     # config persistente (tema, atalhos, layout)
+    ├── shortcuts.rs  # atalhos customizáveis
+    └── themes.rs     # temas da UI
 ```
 
 > **Importante no Windows:** o projeto precisa do `Cargo.toml` junto
-> com o `main.rs` — sem ele, falta o `arboard` (colar do Pinterest)
-> e o `windows-sys` e o build quebra com `E0433`. Copie os dois.
+> com **todos os arquivos `src/*.rs`** — sem eles, falta o `arboard`
+> (colar do Pinterest) e o `windows-sys` e o build quebra com `E0433`.
+> Copie a pasta `src/` inteira. O zip `cybergrunge-v11-windows.zip`
+> já vem com tudo.
 
 Feito para o Victor — divirta-se desenhando. 🖌️

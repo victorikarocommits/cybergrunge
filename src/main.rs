@@ -8,9 +8,37 @@ use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use image::{Rgba, RgbaImage};
 use std::collections::VecDeque;
 
+// Módulos (v11): o código foi quebrado a partir do main.rs monolítico.
+// Os `pub(crate) use` abaixo re-exportam tudo na raiz, então o resto
+// do código (PaintApp, testes) continua usando os nomes como antes.
+pub(crate) mod blend;
+pub(crate) mod tools;
+pub(crate) mod adjustments;
+pub(crate) mod dithering;
+pub(crate) mod layers;
+pub(crate) mod versions;
+pub(crate) mod update;
+pub(crate) mod clipboard;
+pub(crate) mod config;
+pub(crate) mod shortcuts;
+pub(crate) mod themes;
+pub(crate) mod ui;
+
+pub(crate) use blend::*;
+pub(crate) use tools::*;
+pub(crate) use adjustments::*;
+pub(crate) use dithering::*;
+pub(crate) use layers::*;
+pub(crate) use versions::*;
+pub(crate) use update::*;
+#[cfg(windows)]
+pub(crate) use clipboard::*;
+pub(crate) use config::*;
+pub(crate) use shortcuts::*;
+
 const DEFAULT_W: u32 = 800;
 const DEFAULT_H: u32 = 600;
-const MAX_UNDO: usize = 25;
+const MAX_UNDO: usize = 30;
 
 // ================= ATUALIZAÇÃO AUTOMÁTICA (v10) =================
 // Versão embutida no .exe. SEMPRE subir junto com o arquivo VERSION
@@ -20,970 +48,15 @@ const MAX_UNDO: usize = 25;
 // saiu versão nova. Ele NÃO consegue se substituir sozinho no
 // Windows (o arquivo fica travado enquanto roda), por isso só avisa
 // e oferece o download — a troca do .exe é manual.
-const APP_VERSION: u32 = 10;
-const UPDATE_VERSION_URL: &str =
-    "https://raw.githubusercontent.com/victorikarocommits/cybergrunge/main/VERSION";
-const UPDATE_RELEASES_URL: &str =
-    "https://github.com/victorikarocommits/cybergrunge/releases";
-
-/// "10", "v10" ou "10 # comentário" -> Some(10). Qualquer outra coisa -> None.
-fn parse_remote_version(text: &str) -> Option<u32> {
-    let t = text.trim().trim_start_matches('v').trim_start_matches('V');
-    let num: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num.is_empty() {
-        None
-    } else {
-        num.parse().ok()
-    }
-}
-
-/// Procura o src/main.rs do projeto perto do .exe (pasta do dev) ou
-/// na pasta atual. Nada encontrado -> None (exe avulso, sem fonte).
-fn find_local_main_rs() -> Option<std::path::PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("src/main.rs"));
-            candidates.push(dir.join("main.rs"));
-            candidates.push(dir.join("../src/main.rs"));
-            candidates.push(dir.join("../../src/main.rs"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("src/main.rs"));
-        candidates.push(cwd.join("main.rs"));
-    }
-    candidates.into_iter().find(|c| c.is_file())
-}
-
-/// true quando o main.rs local foi modificado depois que este .exe
-/// foi compilado — ou seja, o .exe aberto é mais velho que o fonte.
-/// É assim que o app "percebe" que o main.rs mudou no PC do dev.
-fn local_main_rs_newer_than_exe() -> bool {
-    let Some(src) = find_local_main_rs() else {
-        return false;
-    };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let (Ok(src_meta), Ok(exe_meta)) = (std::fs::metadata(&src), std::fs::metadata(&exe)) else {
-        return false;
-    };
-    let (Ok(src_mtime), Ok(exe_mtime)) = (src_meta.modified(), exe_meta.modified()) else {
-        return false;
-    };
-    src_mtime > exe_mtime
-}
-
-/// Baixa um texto curto pela URL, sem dependência nova.
-fn download_text(url: &str) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Com::Urlmon::URLDownloadToFileW;
-        let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        let tmp = std::env::temp_dir()
-            .join(format!("cybergrunge-update-{}.tmp", std::process::id()));
-        let tmp_w: Vec<u16> = tmp
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let hr = unsafe {
-            URLDownloadToFileW(
-                std::ptr::null_mut(),
-                url_w.as_ptr(),
-                tmp_w.as_ptr(),
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if hr != 0 {
-            return Err(format!("download falhou (código {:#x})", hr));
-        }
-        let text = std::fs::read_to_string(&tmp).map_err(|e| e.to_string());
-        let _ = std::fs::remove_file(&tmp);
-        text
-    }
-    #[cfg(not(windows))]
-    {
-        let out = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "10", url])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err("download falhou (curl)".to_string());
-        }
-        String::from_utf8(out.stdout).map_err(|e| e.to_string())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tool {
-    Move,
-    Select,
-    EllipseSelect,
-    Lasso,
-    PolyLasso,
-    MagicWand,
-    QuickSelect,
-    ObjectSelect,
-    Crop,
-    Picker,
-    Brush,
-    Pencil,
-    Eraser,
-    HealingBrush,
-    CloneStamp,
-    HistoryBrush,
-    Blur,
-    Sharpen,
-    Smudge,
-    Gradient,
-    Fill,
-    Dodge,
-    Burn,
-    Sponge,
-    Pen,
-    Text,
-    VerticalText,
-    PathSelect,
-    Shapes,
-    Line,
-    RgbSplitBrush,
-    Glitch,
-    PixelSortBrush,
-    DisplaceBrush,
-    NoiseBrush,
-    GrungeBrush,
-    DitherBrush,
-    CloneGlitch,
-    WarpBrush,
-    ZoomTool,
-    Hand,
-}
-
-/// Tipo do gradiente (menu do gradiente).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GradientType {
-    Linear,
-    Radial,
-    Reflected,
-    Angle,
-    Diamond,
-}
-
-impl GradientType {
-    fn name(self) -> &'static str {
-        match self {
-            GradientType::Linear => "Linear",
-            GradientType::Radial => "Radial",
-            GradientType::Reflected => "Refletido",
-            GradientType::Angle => "Ângulo",
-            GradientType::Diamond => "Diamante",
-        }
-    }
-}
-
-/// Forma desenhada pela ferramenta Formas.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShapeKind {
-    Retangulo,
-    Elipse,
-    Triangulo,
-    Losango,
-    Estrela,
-}
-
-impl ShapeKind {
-    fn name(self) -> &'static str {
-        match self {
-            ShapeKind::Retangulo => "Retângulo",
-            ShapeKind::Elipse => "Elipse",
-            ShapeKind::Triangulo => "Triângulo",
-            ShapeKind::Losango => "Losango",
-            ShapeKind::Estrela => "Estrela",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TextMode {
-    Normal,
-    Glitch,
-    Pixel,
-    Liquid,
-    Outline,
-    Noise,
-    Displace,
-    Vertical,
-    Broken,
-    Distressed,
-}
-
-impl TextMode {
-    fn name(&self) -> &'static str {
-        match self {
-            TextMode::Normal => "Normal",
-            TextMode::Glitch => "Glitch",
-            TextMode::Pixel => "Pixel",
-            TextMode::Liquid => "Líquido",
-            TextMode::Outline => "Contorno",
-            TextMode::Noise => "Preenchimento com ruído",
-            TextMode::Displace => "Deslocamento",
-            TextMode::Vertical => "Vertical",
-            TextMode::Broken => "Glifos quebrados",
-            TextMode::Distressed => "Desgastada",
-        }
-    }
-}
-
-impl Tool {
-    fn name(&self) -> &'static str {
-        match self {
-            Tool::Move => "Mover",
-            Tool::Select => "Seleção Retangular",
-            Tool::EllipseSelect => "Seleção Elíptica",
-            Tool::Lasso => "Laço",
-            Tool::PolyLasso => "Laço Poligonal",
-            Tool::MagicWand => "Varinha Mágica",
-            Tool::QuickSelect => "Seleção Rápida",
-            Tool::ObjectSelect => "Seleção de Objeto",
-            Tool::Crop => "Cortar",
-            Tool::Picker => "Conta-gotas",
-            Tool::Brush => "Pincel",
-            Tool::Pencil => "Lápis",
-            Tool::Eraser => "Borracha",
-            Tool::HealingBrush => "Pincel de Recuperação",
-            Tool::CloneStamp => "Carimbo",
-            Tool::HistoryBrush => "Pincel de História",
-            Tool::Blur => "Desfoque",
-            Tool::Sharpen => "Nitidez",
-            Tool::Smudge => "Smudge (Borrar)",
-            Tool::Gradient => "Gradiente",
-            Tool::Fill => "Balde de Tinta",
-            Tool::Dodge => "Clarear (Dodge)",
-            Tool::Burn => "Escurecer (Burn)",
-            Tool::Sponge => "Esponja",
-            Tool::Pen => "Caneta",
-            Tool::Text => "Texto Horizontal",
-            Tool::VerticalText => "Texto Vertical",
-            Tool::PathSelect => "Seleção de Demarcador",
-            Tool::Shapes => "Formas",
-            Tool::Line => "Linha",
-            Tool::RgbSplitBrush => "RGB Split",
-            Tool::Glitch => "Glitch Brush",
-            Tool::PixelSortBrush => "Pixel Sort",
-            Tool::DisplaceBrush => "Displacement",
-            Tool::NoiseBrush => "Noise Brush",
-            Tool::GrungeBrush => "Grunge Brush",
-            Tool::DitherBrush => "Dithering Brush",
-            Tool::CloneGlitch => "Clone Glitch",
-            Tool::WarpBrush => "Warp",
-            Tool::ZoomTool => "Lupa",
-            Tool::Hand => "Mão",
-        }
-    }
-}
-
-// ================= AJUSTES (menu do Photoshop do print) =================
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Adjustment {
-    BrightnessContrast,
-    Levels,
-    Curves,
-    Exposure,
-    Vibrance,
-    HueSaturation,
-    ColorBalance,
-    BlackWhite,
-    PhotoFilter,
-    ChannelMixer,
-    ColorLookup,
-    Invert,
-    Posterize,
-    Threshold,
-    GradientMap,
-    SelectiveColor,
-    ShadowsHighlights,
-    HdrTonize,
-    Desaturate,
-    MatchColor,
-    ReplaceColor,
-    Equalize,
-}
-
-impl Adjustment {
-    fn name(&self) -> &'static str {
-        match self {
-            Adjustment::BrightnessContrast => "Brilho/contraste",
-            Adjustment::Levels => "Níveis",
-            Adjustment::Curves => "Curvas",
-            Adjustment::Exposure => "Exposição",
-            Adjustment::Vibrance => "Vibração",
-            Adjustment::HueSaturation => "Matiz/saturação",
-            Adjustment::ColorBalance => "Equilíbrio de cores",
-            Adjustment::BlackWhite => "Preto e branco",
-            Adjustment::PhotoFilter => "Filtro de fotos",
-            Adjustment::ChannelMixer => "Misturador de canais",
-            Adjustment::ColorLookup => "Pesquisa de cores",
-            Adjustment::Invert => "Inverter",
-            Adjustment::Posterize => "Posterizar",
-            Adjustment::Threshold => "Limiar",
-            Adjustment::GradientMap => "Mapa de degradê",
-            Adjustment::SelectiveColor => "Cor seletiva",
-            Adjustment::ShadowsHighlights => "Sombras/realces",
-            Adjustment::HdrTonize => "Tonalização HDR",
-            Adjustment::Desaturate => "Dessaturar",
-            Adjustment::MatchColor => "Corresponder cores",
-            Adjustment::ReplaceColor => "Substituir cor",
-            Adjustment::Equalize => "Equalizar",
-        }
-    }
-
-    // Sliders do diálogo: (rótulo, mínimo, máximo)
-    fn sliders(&self) -> &'static [(&'static str, f32, f32)] {
-        match self {
-            Adjustment::BrightnessContrast => &[("Brilho", -100.0, 100.0), ("Contraste", -100.0, 100.0)],
-            Adjustment::Levels => &[("Pretos", 0.0, 255.0), ("Gama", 0.1, 3.0), ("Brancos", 0.0, 255.0)],
-            Adjustment::Curves => &[("Gama", 0.1, 3.0), ("Curva em S", -100.0, 100.0)],
-            Adjustment::Exposure => &[("Exposição (stops)", -3.0, 3.0), ("Deslocamento", -50.0, 50.0)],
-            Adjustment::Vibrance => &[("Vibração", -100.0, 100.0), ("Saturação", -100.0, 100.0)],
-            Adjustment::HueSaturation => &[("Matiz", -180.0, 180.0), ("Saturação", -100.0, 100.0), ("Luminosidade", -100.0, 100.0)],
-            Adjustment::ColorBalance => &[("Vermelho", -100.0, 100.0), ("Verde", -100.0, 100.0), ("Azul", -100.0, 100.0)],
-            Adjustment::BlackWhite => &[("Vermelho", 0.0, 100.0), ("Verde", 0.0, 100.0), ("Azul", 0.0, 100.0)],
-            Adjustment::PhotoFilter => &[("Densidade", 0.0, 100.0)],
-            Adjustment::ChannelMixer => &[("Canal de saída (0=R, 1=G, 2=B)", 0.0, 2.0), ("Vermelho", -100.0, 200.0), ("Verde", -100.0, 200.0), ("Azul", -100.0, 200.0)],
-            Adjustment::ColorLookup => &[("Predefinição (0=Noite, 1=Sépia, 2=Frio, 3=Quente)", 0.0, 3.0)],
-            Adjustment::Posterize => &[("Níveis", 2.0, 16.0)],
-            Adjustment::Threshold => &[("Limiar", 0.0, 255.0)],
-            Adjustment::SelectiveColor => &[("Família (0=Verm, 1=Amar, 2=Verd, 3=Ciano, 4=Azul, 5=Magen)", 0.0, 5.0), ("Ciano", -100.0, 100.0), ("Magenta", -100.0, 100.0), ("Amarelo", -100.0, 100.0)],
-            Adjustment::ShadowsHighlights => &[("Sombras", -100.0, 100.0), ("Realces", -100.0, 100.0)],
-            Adjustment::HdrTonize => &[("Força", 0.0, 100.0), ("Saturação", -100.0, 100.0)],
-            Adjustment::ReplaceColor => &[("Tolerância", 0.0, 100.0)],
-            _ => &[],
-        }
-    }
-
-    // (precisa da cor A?, precisa da cor B?)
-    fn needs_colors(&self) -> (bool, bool) {
-        match self {
-            Adjustment::PhotoFilter => (true, false),
-            Adjustment::GradientMap => (true, true),
-            Adjustment::ReplaceColor => (true, true),
-            _ => (false, false),
-        }
-    }
-
-    // Dá para mostrar a prévia ao vivo na tela (por pixel)?
-    fn is_live(&self) -> bool {
-        !matches!(self, Adjustment::Equalize | Adjustment::MatchColor)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DitherMode {
-    FloydSteinberg,
-    Atkinson,
-    Jarvis,
-    Stucki,
-    Burkes,
-    Sierra3,
-    Sierra2,
-    SierraLite,
-    Bayer2,
-    Bayer4,
-    Bayer8,
-    Bayer16,
-    Clustered,
-    RandomNoise,
-    Threshold,
-}
-
-impl DitherMode {
-    fn name(&self) -> &'static str {
-        match self {
-            DitherMode::FloydSteinberg => "Floyd–Steinberg",
-            DitherMode::Atkinson => "Atkinson",
-            DitherMode::Jarvis => "Jarvis-Judice-Ninke",
-            DitherMode::Stucki => "Stucki",
-            DitherMode::Burkes => "Burkes",
-            DitherMode::Sierra3 => "Sierra 3 fileiras",
-            DitherMode::Sierra2 => "Sierra 2 fileiras",
-            DitherMode::SierraLite => "Sierra Lite",
-            DitherMode::Bayer2 => "Bayer 2×2",
-            DitherMode::Bayer4 => "Bayer 4×4",
-            DitherMode::Bayer8 => "Bayer 8×8",
-            DitherMode::Bayer16 => "Bayer 16×16",
-            DitherMode::Clustered => "Ponto aglomerado",
-            DitherMode::RandomNoise => "Ruído aleatório",
-            DitherMode::Threshold => "Limiar (sem erro)",
-        }
-    }
-}
-
-// Matriz de Bayer gerada por recursão (vale para 2, 4, 8, 16, ...)
-fn bayer_matrix(size: usize) -> Vec<Vec<u32>> {
-    let mut m = vec![vec![0u32]];
-    let mut n = 1;
-    while n < size {
-        let mut next = vec![vec![0u32; n * 2]; n * 2];
-        for y in 0..n {
-            for x in 0..n {
-                let v = m[y][x];
-                next[y][x] = 4 * v;
-                next[y][x + n] = 4 * v + 2;
-                next[y + n][x] = 4 * v + 3;
-                next[y + n][x + n] = 4 * v + 1;
-            }
-        }
-        m = next;
-        n *= 2;
-    }
-    m
-}
-
-fn nearest_palette(p: [f32; 3], pal: &[[f32; 3]]) -> [f32; 3] {
-    let mut best = pal[0];
-    let mut best_d = f32::MAX;
-    for c in pal {
-        let d = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
-        if d < best_d {
-            best_d = d;
-            best = *c;
-        }
-    }
-    best
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DitherPalette {
-    Cores,
-    Cinza,
-    PretoBranco,
-    PaletaXP,
-    GameBoy,
-    Cga,
-    Pico8,
-    Commodore64,
-    ZxSpectrum,
-    Sepia,
-    Vaporwave,
-    Matrix,
-    Fire,
-    Ansi,
-}
-
-impl DitherPalette {
-    fn name(&self) -> &'static str {
-        match self {
-            DitherPalette::Cores => "Cores (níveis)",
-            DitherPalette::Cinza => "Cinza",
-            DitherPalette::PretoBranco => "Preto e branco (1-bit)",
-            DitherPalette::PaletaXP => "Paleta XP (16 cores)",
-            DitherPalette::GameBoy => "Game Boy (4 tons)",
-            DitherPalette::Cga => "CGA (16 cores)",
-            DitherPalette::Pico8 => "PICO-8 (16 cores)",
-            DitherPalette::Commodore64 => "Commodore 64 (16)",
-            DitherPalette::ZxSpectrum => "ZX Spectrum (15)",
-            DitherPalette::Sepia => "Sépia",
-            DitherPalette::Vaporwave => "Vaporwave",
-            DitherPalette::Matrix => "Matrix (verde)",
-            DitherPalette::Fire => "Fogo",
-            DitherPalette::Ansi => "ANSI (16 cores)",
-        }
-    }
-}
-
-fn xp_palette() -> [Color32; 28] {
-    [
-        Color32::BLACK,
-        Color32::from_rgb(127, 127, 127),
-        Color32::from_rgb(136, 0, 21),
-        Color32::from_rgb(237, 28, 36),
-        Color32::from_rgb(255, 127, 39),
-        Color32::from_rgb(255, 242, 0),
-        Color32::from_rgb(34, 177, 76),
-        Color32::from_rgb(0, 162, 232),
-        Color32::from_rgb(63, 72, 204),
-        Color32::from_rgb(163, 73, 164),
-        Color32::WHITE,
-        Color32::from_rgb(195, 195, 195),
-        Color32::from_rgb(185, 122, 87),
-        Color32::from_rgb(255, 174, 201),
-        Color32::from_rgb(255, 201, 14),
-        Color32::from_rgb(239, 228, 176),
-        Color32::from_rgb(181, 230, 29),
-        Color32::from_rgb(153, 217, 234),
-        Color32::from_rgb(112, 146, 190),
-        Color32::from_rgb(57, 255, 20),
-        Color32::from_rgb(255, 0, 229),
-        Color32::from_rgb(0, 255, 249),
-        Color32::from_rgb(64, 64, 64),
-        Color32::from_rgb(128, 0, 0),
-        Color32::from_rgb(128, 64, 0),
-        Color32::from_rgb(128, 128, 0),
-        Color32::from_rgb(0, 128, 0),
-        Color32::from_rgb(0, 0, 128),
-    ]
-}
-
-fn rgba(c: Color32) -> Rgba<u8> {
-    Rgba([c.r(), c.g(), c.b(), 255])
-}
-
-// Modos de sobreposição (blend modes) do Photoshop, com os nomes em
-// português exatamente como no menu do print: Luz suave, Luz direta,
-// Luz brilhante, Luz linear, Luz do pino, Mistura sólida, Diferença,
-// Exclusão, Subtrair, Divisão, Matiz, Saturação, Cor, Luminosidade...
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BlendMode {
-    Normal,
-    Dissolve,
-    Darken,
-    Multiply,
-    ColorBurn,
-    LinearBurn,
-    DarkerColor,
-    Lighten,
-    Screen,
-    ColorDodge,
-    LinearDodge,
-    LighterColor,
-    Overlay,
-    SoftLight,
-    HardLight,
-    VividLight,
-    LinearLight,
-    PinLight,
-    HardMix,
-    Difference,
-    Exclusion,
-    Subtract,
-    Divide,
-    Hue,
-    Saturation,
-    Color,
-    Luminosity,
-}
-
-impl BlendMode {
-    fn name(&self) -> &'static str {
-        match self {
-            BlendMode::Normal => "Normal",
-            BlendMode::Dissolve => "Dissolver",
-            BlendMode::Darken => "Escurecer",
-            BlendMode::Multiply => "Multiplicar",
-            BlendMode::ColorBurn => "Subexpor cor",
-            BlendMode::LinearBurn => "Subexpor linear",
-            BlendMode::DarkerColor => "Cor mais escura",
-            BlendMode::Lighten => "Clarear",
-            BlendMode::Screen => "Tela",
-            BlendMode::ColorDodge => "Superexpor cor",
-            BlendMode::LinearDodge => "Superexpor linear",
-            BlendMode::LighterColor => "Cor mais clara",
-            BlendMode::Overlay => "Sobrepor",
-            BlendMode::SoftLight => "Luz suave",
-            BlendMode::HardLight => "Luz direta",
-            BlendMode::VividLight => "Luz brilhante",
-            BlendMode::LinearLight => "Luz linear",
-            BlendMode::PinLight => "Luz do pino",
-            BlendMode::HardMix => "Mistura sólida",
-            BlendMode::Difference => "Diferença",
-            BlendMode::Exclusion => "Exclusão",
-            BlendMode::Subtract => "Subtrair",
-            BlendMode::Divide => "Divisão",
-            BlendMode::Hue => "Matiz",
-            BlendMode::Saturation => "Saturação",
-            BlendMode::Color => "Cor",
-            BlendMode::Luminosity => "Luminosidade",
-        }
-    }
-    fn all() -> [BlendMode; 27] {
-        [
-            BlendMode::Normal,
-            BlendMode::Dissolve,
-            BlendMode::Darken,
-            BlendMode::Multiply,
-            BlendMode::ColorBurn,
-            BlendMode::LinearBurn,
-            BlendMode::DarkerColor,
-            BlendMode::Lighten,
-            BlendMode::Screen,
-            BlendMode::ColorDodge,
-            BlendMode::LinearDodge,
-            BlendMode::LighterColor,
-            BlendMode::Overlay,
-            BlendMode::SoftLight,
-            BlendMode::HardLight,
-            BlendMode::VividLight,
-            BlendMode::LinearLight,
-            BlendMode::PinLight,
-            BlendMode::HardMix,
-            BlendMode::Difference,
-            BlendMode::Exclusion,
-            BlendMode::Subtract,
-            BlendMode::Divide,
-            BlendMode::Hue,
-            BlendMode::Saturation,
-            BlendMode::Color,
-            BlendMode::Luminosity,
-        ]
-    }
-    fn to_u8(self) -> u8 {
-        Self::all().iter().position(|m| *m == self).unwrap_or(0) as u8
-    }
-    fn from_u8(v: u8) -> Self {
-        Self::all().get(v as usize).copied().unwrap_or(BlendMode::Normal)
-    }
-}
-
-// --- HSL (para Matiz / Saturação / Cor / Luminosidade) ---
-fn rgb_to_hsl(rgb: [f32; 3]) -> (f32, f32, f32) {
-    let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < 1e-6 {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let sat = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
-    let hue = if max == r {
-        (g - b) / d + if g < b { 6.0 } else { 0.0 }
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    } / 6.0;
-    (hue, sat, l)
-}
-
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
-    if s < 1e-6 {
-        return [l, l, l];
-    }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-    let p = 2.0 * l - q;
-    let hk = h.rem_euclid(1.0);
-    let f = |t: f32| {
-        let t = t.rem_euclid(1.0);
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    [f(hk + 1.0 / 3.0), f(hk), f(hk - 1.0 / 3.0)]
-}
-
-fn lum(rgb: [f32; 3]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-}
-
-// Mistura um pixel inteiro (dst = camada de baixo, src = camada de cima).
-// d e s estão em 0.0..1.0 por canal. x/y só são usados pelo Dissolver.
-fn blend_rgb(mode: BlendMode, dst: [f32; 3], src: [f32; 3], x: u32, y: u32) -> [f32; 3] {
-    let per = |f: fn(f32, f32) -> f32| [f(dst[0], src[0]), f(dst[1], src[1]), f(dst[2], src[2])];
-    match mode {
-        BlendMode::Normal => src,
-        BlendMode::Dissolve => {
-            // Hash determinístico da posição: alguns pixels pegam a cor de
-            // cima, outros ficam com a de baixo (efeito granulado).
-            let h = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)) ^ 0x5bf03635).wrapping_mul(2246822519);
-            if (h >> 24) % 2 == 0 { src } else { dst }
-        }
-        BlendMode::Darken => per(|d, s| d.min(s)),
-        BlendMode::Multiply => per(|d, s| d * s),
-        BlendMode::ColorBurn => per(|d, s| {
-            if s <= 0.0 { 0.0 } else { (1.0 - (1.0 - d) / s).max(0.0) }
-        }),
-        BlendMode::LinearBurn => per(|d, s| (d + s - 1.0).max(0.0)),
-        BlendMode::DarkerColor => {
-            if lum(src) < lum(dst) { src } else { dst }
-        }
-        BlendMode::Lighten => per(|d, s| d.max(s)),
-        BlendMode::Screen => per(|d, s| 1.0 - (1.0 - d) * (1.0 - s)),
-        BlendMode::ColorDodge => per(|d, s| {
-            if s >= 1.0 { 1.0 } else { (d / (1.0 - s)).min(1.0) }
-        }),
-        BlendMode::LinearDodge => per(|d, s| (d + s).min(1.0)),
-        BlendMode::LighterColor => {
-            if lum(src) > lum(dst) { src } else { dst }
-        }
-        BlendMode::Overlay => per(|d, s| {
-            if d < 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) }
-        }),
-        BlendMode::SoftLight => per(|d, s| {
-            // Fórmula W3C (a do Photoshop): D(d) com raiz quadrada
-            let dd = if d <= 0.25 {
-                ((16.0 * d - 12.0) * d.sqrt() + 4.0) * d
-            } else {
-                d.sqrt()
-            };
-            if s <= 0.5 {
-                d - (1.0 - 2.0 * s) * d * (1.0 - d)
-            } else {
-                d + (2.0 * s - 1.0) * (dd - d)
-            }
-        }),
-        BlendMode::HardLight => per(|d, s| {
-            if s < 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) }
-        }),
-        BlendMode::VividLight => per(|d, s| {
-            if s < 0.5 {
-                if s <= 0.0 { 0.0 } else { (1.0 - (1.0 - d) / (2.0 * s)).max(0.0) }
-            } else if s >= 1.0 {
-                1.0
-            } else {
-                (d / (2.0 * (1.0 - s))).min(1.0)
-            }
-        }),
-        BlendMode::LinearLight => per(|d, s| (d + 2.0 * s - 1.0).clamp(0.0, 1.0)),
-        BlendMode::PinLight => per(|d, s| {
-            if s < 0.5 { d.min(2.0 * s) } else { d.max(2.0 * (s - 0.5)) }
-        }),
-        BlendMode::HardMix => per(|d, s| {
-            let v = if s < 0.5 {
-                if s <= 0.0 { 0.0 } else { (1.0 - (1.0 - d) / (2.0 * s)).max(0.0) }
-            } else if s >= 1.0 {
-                1.0
-            } else {
-                (d / (2.0 * (1.0 - s))).min(1.0)
-            };
-            if v < 0.5 { 0.0 } else { 1.0 }
-        }),
-        BlendMode::Difference => per(|d, s| (d - s).abs()),
-        BlendMode::Exclusion => per(|d, s| d + s - 2.0 * d * s),
-        BlendMode::Subtract => per(|d, s| (d - s).max(0.0)),
-        BlendMode::Divide => per(|d, s| {
-            if s <= 0.0 { 1.0 } else { (d / s).min(1.0) }
-        }),
-        BlendMode::Hue => {
-            let (hs, _, _) = rgb_to_hsl(src);
-            let (_, sd, ld) = rgb_to_hsl(dst);
-            hsl_to_rgb(hs, sd, ld)
-        }
-        BlendMode::Saturation => {
-            let (hd, _, ld) = rgb_to_hsl(dst);
-            let (_, ss, _) = rgb_to_hsl(src);
-            hsl_to_rgb(hd, ss, ld)
-        }
-        BlendMode::Color => {
-            let (hs, ss, _) = rgb_to_hsl(src);
-            let (_, _, ld) = rgb_to_hsl(dst);
-            hsl_to_rgb(hs, ss, ld)
-        }
-        BlendMode::Luminosity => {
-            let (hd, sd, _) = rgb_to_hsl(dst);
-            let (_, _, ls) = rgb_to_hsl(src);
-            hsl_to_rgb(hd, sd, ls)
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TransformHandle {
-    Move,
-    NW,
-    N,
-    NE,
-    E,
-    SE,
-    S,
-    SW,
-    W,
-}
-
-#[derive(Clone)]
-struct Layer {
-    name: String,
-    image: RgbaImage,
-    visible: bool,
-    opacity: f32,
-    fill: f32,
-    blend: BlendMode,
-    /// Posição do canto superior esquerdo da imagem da camada em
-    /// coordenadas da tela. Uma camada pode ser arrastada para fora da
-    /// tela e voltar sem perder pixels (como no Photoshop: a camada não é
-    /// recortada pela tela, só fica parcialmente fora de vista).
-    /// A imagem sempre cobre a tela inteira: offset <= (0,0) e
-    /// offset + tamanho >= tamanho da tela (garantido por shift_active_layer).
-    offset: (i32, i32),
-    /// Camada trancada: não aceita desenho nem deslocamento.
-    locked: bool,
-}
-
-impl Layer {
-    fn new(name: &str, w: u32, h: u32, fill: Option<Rgba<u8>>) -> Self {
-        let mut image = RgbaImage::new(w, h);
-        let c = fill.unwrap_or(Rgba([0, 0, 0, 0]));
-        for px in image.pixels_mut() {
-            *px = c;
-        }
-        Self {
-            name: name.to_string(),
-            image,
-            visible: true,
-            opacity: 1.0,
-            fill: 1.0,
-            blend: BlendMode::Normal,
-            offset: (0, 0),
-            locked: false,
-        }
-    }
-    /// Tipo da camada p/ o filtro "Tipo" do painel (como no Photoshop):
-    /// derivado do nome — camadas de ajuste se chamam "Ajuste".
-    fn kind(&self) -> LayerKind {
-        if self.name == "Ajuste" {
-            LayerKind::Ajuste
-        } else if self.name.starts_with("Texto") {
-            LayerKind::Texto
-        } else {
-            LayerKind::Imagem
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LayerKind {
-    Imagem,
-    Ajuste,
-    Texto,
-    Forma,
-    Objeto,
-}
-
-impl LayerKind {
-    fn label(self) -> &'static str {
-        match self {
-            LayerKind::Imagem => "Imagem",
-            LayerKind::Ajuste => "Ajuste",
-            LayerKind::Texto => "Texto",
-            LayerKind::Forma => "Forma",
-            LayerKind::Objeto => "Objeto inteligente",
-        }
-    }
-}
-
-// ================= CONTROLE DE VERSÕES (v9) =================
-// Cada Salvar (Ctrl+S) guarda uma cópia do arquivo salvo + um
-// instantâneo das camadas (.cgr) numa pasta "<nome>.versoes/" ao lado
-// do arquivo. A lista é lida do disco, então as versões sobrevivem
-// a fechar e reabrir o app — e restaurar traz as camadas de volta.
-#[derive(Clone, Debug)]
-struct FileVersion {
-    number: u32,
-    file_name: String,
-    path: std::path::PathBuf,
-    project_path: Option<std::path::PathBuf>,
-    timestamp: String,
-    size_bytes: u64,
-    width: u32,
-    height: u32,
-}
-
-fn format_bytes(n: u64) -> String {
-    if n < 1024 {
-        format!("{} B", n)
-    } else if n < 1024 * 1024 {
-        format!("{:.1} KB", n as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
-    }
-}
-
-/// Hash FNV-1a (só p/ detectar "nada mudou desde a última versão").
-fn hash_bytes(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn png_bytes_of(img: &RgbaImage) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    image::DynamicImage::ImageRgba8(img.clone())
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .ok()?;
-    Some(buf)
-}
-
-/// (data/hora p/ mostrar, carimbo p/ o nome do arquivo), em horário
-/// de Brasília (UTC-3; o Brasil não tem horário de verão desde 2019).
-fn version_timestamp() -> (String, String) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-        - 3 * 3600;
-    let days = secs.div_euclid(86400);
-    let rem = secs.rem_euclid(86400);
-    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Algoritmo civil (Howard Hinnant): dias desde 1970-01-01 -> a/m/d.
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (
-        format!("{:02}/{:02}/{} {:02}:{:02}", d, m, y, hh, mm),
-        format!("{}-{:02}-{:02}_{:02}-{:02}-{:02}", y, m, d, hh, mm, ss),
-    )
-}
-
-/// "v003_2026-12-10_16-57-00.png" -> (3, "10/12/2026 16:57").
-fn parse_version_filename(name: &str) -> Option<(u32, String)> {
-    let stem = name.rsplit_once('.')?.0;
-    let mut parts = stem.split('_');
-    let v = parts.next()?;
-    let date = parts.next()?;
-    let time = parts.next()?;
-    let number: u32 = v.strip_prefix('v')?.parse().ok()?;
-    let mut dp = date.split('-');
-    let (y, m, d) = (dp.next()?, dp.next()?, dp.next()?);
-    let mut tp = time.split('-');
-    let (hh, mm) = (tp.next()?, tp.next()?);
-    Some((number, format!("{}/{}/{} {}:{}", d, m, y, hh, mm)))
-}
-
-fn rd_u32(b: &[u8], cur: &mut usize) -> Result<u32, String> {
-    if *cur + 4 > b.len() {
-        return Err("arquivo .cgr truncado".into());
-    }
-    let v = u32::from_le_bytes(b[*cur..*cur + 4].try_into().unwrap());
-    *cur += 4;
-    Ok(v)
-}
-fn rd_i32(b: &[u8], cur: &mut usize) -> Result<i32, String> {
-    Ok(rd_u32(b, cur)? as i32)
-}
-fn rd_f32(b: &[u8], cur: &mut usize) -> Result<f32, String> {
-    Ok(f32::from_bits(rd_u32(b, cur)?))
-}
-fn rd_bytes<'a>(b: &'a [u8], cur: &mut usize, n: usize) -> Result<&'a [u8], String> {
-    if *cur + n > b.len() {
-        return Err("arquivo .cgr truncado".into());
-    }
-    let out = &b[*cur..*cur + n];
-    *cur += n;
-    Ok(out)
-}
-
+const APP_VERSION: u32 = 11;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
     Canais,
+    /// Histórico de undo: lista os estados e permite pular entre eles.
+    Historico,
+    /// Ajustes rápidos: botões que abrem os diálogos de ajuste.
+    Ajustes,
 }
 
 struct PaintApp {
@@ -1009,16 +82,31 @@ struct PaintApp {
     status: String,
     file_path: Option<std::path::PathBuf>,
     dirty: bool,
+    // --- Configuração persistente (v11): tema, atalhos e layout ---
+    config: AppConfig,
+    // --- Autosave / recuperação de crash (v11) ---
+    last_autosave: std::time::Instant,
+    autosave_path: Option<std::path::PathBuf>,
+    show_autosave_prompt: bool,
+    autosave_prompt_path: Option<std::path::PathBuf>,
+    autosave_prompt_info: String,
+    // --- Diálogo de atalhos (v11) ---
+    show_shortcuts_dialog: bool,
+    shortcut_listening: Option<ShortcutAction>,
     // --- Controle de versões (v9) ---
     versions: Vec<FileVersion>,
     show_versions: bool,
     last_version_hash: Option<u64>,
     // --- Atualização automática (v10) ---
     update_check_started: bool,
-    update_rx: Option<std::sync::mpsc::Receiver<Result<u32, String>>>,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateCheck>>,
     update_remote: Option<u32>,
     update_error: Option<String>,
     show_update: bool,
+    /// Hash SHA256 esperado do artefato da nova versão (do SHA256SUMS
+    /// do repo, v11) e o motivo quando não foi possível obtê-lo.
+    update_sha256: Option<String>,
+    update_sha256_error: Option<String>,
     show_source_warning: bool,
     // Estado do arrastar de camadas (reordenar no painel, feito à mão p/
     // ser preciso como no Photoshop: linha de inserção segue o mouse).
@@ -1122,7 +210,7 @@ impl Default for PaintApp {
         for p in canvas.pixels_mut() {
             *p = Rgba([255, 255, 255, 255]);
         }
-        Self {
+        let mut app = Self {
             canvas,
             texture: None,
             texture_dirty: true,
@@ -1145,6 +233,14 @@ impl Default for PaintApp {
             status: "Pronto. Escolha uma ferramenta e desenhe na tela.".to_string(),
             file_path: None,
             dirty: false,
+            config: AppConfig::load(),
+            last_autosave: std::time::Instant::now(),
+            autosave_path: None,
+            show_autosave_prompt: false,
+            autosave_prompt_path: None,
+            autosave_prompt_info: String::new(),
+            show_shortcuts_dialog: false,
+            shortcut_listening: None,
             versions: Vec::new(),
             show_versions: false,
             last_version_hash: None,
@@ -1153,6 +249,8 @@ impl Default for PaintApp {
             update_remote: None,
             update_error: None,
             show_update: false,
+            update_sha256: None,
+            update_sha256_error: None,
             show_source_warning: false,
             layer_drag: None,
             layer_drag_target: None,
@@ -1224,7 +322,11 @@ impl Default for PaintApp {
             text_input: "CYBERGRUNGE".to_string(),
             text_size: 3,
             text_mode: TextMode::Normal,
-        }
+        };
+        // Recuperação de crash (v11): se o último uso deixou um backup
+        // automático sem salvar, oferece restaurar ao abrir.
+        app.check_startup_autosave();
+        app
     }
 }
 
@@ -1254,11 +356,7 @@ impl PaintApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
-            let r = download_text(UPDATE_VERSION_URL).and_then(|t| {
-                parse_remote_version(&t)
-                    .ok_or_else(|| "VERSION do GitHub não tem número válido".to_string())
-            });
-            let _ = tx.send(r);
+            let _ = tx.send(check_update());
         });
     }
 
@@ -1266,7 +364,9 @@ impl PaintApp {
     fn poll_update_check(&mut self) {
         if let Some(rx) = &self.update_rx {
             if let Ok(result) = rx.try_recv() {
-                match result {
+                self.update_sha256 = result.sha256;
+                self.update_sha256_error = result.sha256_error;
+                match result.version {
                     Ok(remote) if remote > APP_VERSION => {
                         self.update_remote = Some(remote);
                         self.show_update = true;
@@ -1292,6 +392,8 @@ impl PaintApp {
         self.update_check_started = false;
         self.update_remote = None;
         self.update_error = None;
+        self.update_sha256 = None;
+        self.update_sha256_error = None;
         self.show_update = false;
         self.start_update_check();
     }
@@ -1318,11 +420,39 @@ impl PaintApp {
     fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
             self.undo.push(self.layers.clone());
+            // O redo também empilha no undo: respeita o mesmo limite
+            // (v11: 30 estados) para o histórico não crescer sem fim.
+            if self.undo.len() > MAX_UNDO {
+                self.undo.remove(0);
+            }
             self.layers = next;
             self.active_layer = self.active_layer.min(self.layers.len().saturating_sub(1));
             self.texture_dirty = true;
             self.status = "Refeito.".to_string();
         }
+    }
+
+    /// Pula para um estado do histórico (aba Histórico, v11): `index`
+    /// conta os estados do undo (0 = mais antigo) e `undo.len()` é o
+    /// estado atual. Desfaz/refaz o quanto for preciso para chegar lá.
+    fn jump_to_history(&mut self, index: usize) {
+        // undo.len() + redo.len() é o total de estados (não muda ao
+        // desfazer/refazer: um estado só troca de pilha).
+        let target = index.min(self.undo.len() + self.redo.len());
+        while self.undo.len() > target {
+            let prev_len = self.undo.len();
+            self.undo();
+            if self.undo.len() == prev_len {
+                break;
+            }
+        }
+        while self.undo.len() < target {
+            if self.redo.is_empty() {
+                break;
+            }
+            self.redo();
+        }
+        self.status = format!("Histórico: estado {}/{}.", target + 1, self.undo.len() + 1);
     }
 
     fn active_image(&self) -> &RgbaImage {
@@ -4707,8 +3837,12 @@ impl PaintApp {
                         Self::quantize_pixel([old[0] + t, old[1] + t, old[2] + t], palette, levels)
                     }
                     DitherMode::RandomNoise => {
+                        // Hash determinístico de (x, y). O hash é usize
+                        // (64 bits): máscara de 8 bits depois do shift,
+                        // senão `hh >> 24` passa de 255 e o limiar explode
+                        // (bug da v10: o modo devolvia tudo branco).
                         let hh = (x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)) ^ 0x5bf03635).wrapping_mul(2246822519);
-                        let t = ((hh >> 24) as f32 / 255.0 - 0.5) * (255.0 / levels as f32);
+                        let t = (((hh >> 24) & 0xFF) as f32 / 255.0 - 0.5) * (255.0 / levels as f32);
                         Self::quantize_pixel([old[0] + t, old[1] + t, old[2] + t], palette, levels)
                     }
                     _ => Self::quantize_pixel(old, palette, levels),
@@ -5512,6 +4646,8 @@ impl PaintApp {
                 self.file_path = Some(path.to_path_buf());
                 self.texture_dirty = true;
                 self.refresh_versions();
+                // Backup mais novo que o arquivo? Oferece restaurar (v11).
+                self.check_file_autosave(path);
                 self.status = format!("Aberto: {}", path.display());
             }
             Err(e) => self.status = format!("Não consegui abrir {}: {}", path.display(), e),
@@ -5604,6 +4740,124 @@ impl PaintApp {
                 Err(e) => self.status = format!("Não consegui salvar: {}", e),
             }
         }
+    }
+
+    // ================= AUTOSAVE / RECUPERAÇÃO DE CRASH (v11) =================
+    // Backup automático do projeto (.cgr, formato v2) a cada 5 minutos
+    // e ao fechar, se houver alterações não salvas. O backup fica ao
+    // lado do arquivo atual ("<nome>.autosave.cgr") ou, se o trabalho
+    // ainda não foi salvo nenhuma vez, na pasta temporária. O arquivo
+    // do usuário NUNCA é sobrescrito sem ele confirmar.
+    const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// Caminho do backup para um arquivo (irmão dele) ou p/ o trabalho
+    /// sem nome (pasta temporária).
+    fn autosave_path_for(file: Option<&std::path::Path>) -> std::path::PathBuf {
+        match file {
+            Some(p) => {
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "desenho".to_string());
+                p.with_file_name(format!("{}.autosave.cgr", stem))
+            }
+            None => std::env::temp_dir().join("cybergrunge-autosave.cgr"),
+        }
+    }
+
+    /// Grava o backup agora (só se houver alterações não salvas).
+    fn do_autosave(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let path = Self::autosave_path_for(self.file_path.as_deref());
+        match self.serialize_project() {
+            Ok(bytes) => match std::fs::write(&path, bytes) {
+                Ok(()) => {
+                    self.autosave_path = Some(path);
+                    self.last_autosave = std::time::Instant::now();
+                    self.status = "Backup automático salvo.".to_string();
+                }
+                Err(e) => self.status = format!("Não consegui salvar o backup automático: {}", e),
+            },
+            Err(e) => self.status = format!("Não consegui gerar o backup automático: {}", e),
+        }
+    }
+
+    /// Chamada a cada quadro: grava o backup quando passou o intervalo.
+    fn maybe_autosave(&mut self) {
+        if self.dirty && self.last_autosave.elapsed() >= Self::AUTOSAVE_INTERVAL {
+            self.do_autosave();
+        }
+    }
+
+    /// Ao abrir o app: se existe backup temporário de um trabalho sem
+    /// nome (crash/fechamento sem salvar), oferece restaurar.
+    fn check_startup_autosave(&mut self) {
+        let path = Self::autosave_path_for(None);
+        if path.is_file() {
+            let info = match std::fs::metadata(&path) {
+                Ok(m) => format!("{} ({} bytes)", path.display(), m.len()),
+                Err(_) => format!("{}", path.display()),
+            };
+            self.autosave_prompt_path = Some(path);
+            self.autosave_prompt_info = info;
+            self.show_autosave_prompt = true;
+        }
+    }
+
+    /// Ao abrir um arquivo: se o backup dele é mais novo que o arquivo,
+    /// oferece restaurar (o trabalho pode ter fechado sem salvar).
+    fn check_file_autosave(&mut self, path: &std::path::Path) {
+        let backup = Self::autosave_path_for(Some(path));
+        if !backup.is_file() {
+            return;
+        }
+        let (Ok(bm), Ok(fm)) = (
+            std::fs::metadata(&backup).and_then(|m| m.modified()),
+            std::fs::metadata(path).and_then(|m| m.modified()),
+        ) else {
+            return;
+        };
+        if bm > fm {
+            self.autosave_prompt_path = Some(backup);
+            self.autosave_prompt_info = format!(
+                "Backup automático de {} mais novo que o arquivo salvo.",
+                path.display()
+            );
+            self.show_autosave_prompt = true;
+        }
+    }
+
+    /// Restaura as camadas de um backup .cgr (sem tocar no arquivo do
+    /// usuário: marca como alterado para ele salvar quando quiser).
+    fn restore_autosave(&mut self, path: &std::path::Path) {
+        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+            Self::deserialize_project(&b)
+        }) {
+            Ok((layers, active, cw, ch)) => {
+                self.push_undo();
+                self.layers = layers;
+                self.active_layer = active.min(self.layers.len().saturating_sub(1));
+                self.canvas = RgbaImage::new(cw, ch);
+                self.sync_canvas();
+                self.texture_dirty = true;
+                self.dirty = true;
+                self.status = "Backup automático restaurado — salve para confirmar.".to_string();
+                let _ = std::fs::remove_file(path);
+            }
+            Err(e) => self.status = format!("Não consegui restaurar o backup: {}", e),
+        }
+        self.show_autosave_prompt = false;
+        self.autosave_prompt_path = None;
+    }
+
+    /// Descarta o backup oferecido (apaga o arquivo).
+    fn discard_autosave(&mut self) {
+        if let Some(p) = self.autosave_prompt_path.take() {
+            let _ = std::fs::remove_file(&p);
+        }
+        self.show_autosave_prompt = false;
     }
 
     // ================= CONTROLE DE VERSÕES (v9) =================
@@ -5795,11 +5049,13 @@ impl PaintApp {
         let _ = dir;
     }
 
-    /// Formato .cgr (só p/ as versões): cabeçalho + tela + camadas,
-    /// cada camada com um PNG embutido. Sem dependência nova.
+    /// Formato .cgr v2 (v11, só p/ as versões): magic "CGR2" + versão do
+    /// formato (u32) + tela + camadas, cada camada com um PNG embutido.
+    /// Sem dependência nova.
     fn serialize_project(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"CGR1");
+        out.extend_from_slice(CGR_MAGIC_V2);
+        out.extend_from_slice(&CGR_FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.canvas.width().to_le_bytes());
         out.extend_from_slice(&self.canvas.height().to_le_bytes());
         out.extend_from_slice(&(self.active_layer as u32).to_le_bytes());
@@ -5824,9 +5080,21 @@ impl PaintApp {
 
     fn deserialize_project(bytes: &[u8]) -> Result<(Vec<Layer>, usize, u32, u32), String> {
         let mut cur = 0usize;
-        if rd_bytes(bytes, &mut cur, 4)? != b"CGR1" {
+        let magic = rd_bytes(bytes, &mut cur, 4)?;
+        if magic == CGR_MAGIC_V2 {
+            // Formato v2: lê a versão do formato e recusa o que não conhece.
+            let fmt = rd_u32(bytes, &mut cur)?;
+            if fmt != CGR_FORMAT_VERSION {
+                return Err(format!(
+                    "arquivo .cgr de formato v{} (este app lê até v{})",
+                    fmt, CGR_FORMAT_VERSION
+                ));
+            }
+        } else if magic != CGR_MAGIC_V1 {
             return Err("arquivo .cgr inválido".into());
         }
+        // A partir daqui o layout é o mesmo nas duas versões: o v1 não
+        // tinha o campo de versão, o v2 já o consumiu acima.
         let cw = rd_u32(bytes, &mut cur)?;
         let ch = rd_u32(bytes, &mut cur)?;
         let active = rd_u32(bytes, &mut cur)? as usize;
@@ -5894,3183 +5162,6 @@ impl PaintApp {
         self.selection_img = None;
         self.texture_dirty = true;
         self.status = format!("Imagem redimensionada para {}x{}.", w, h);
-    }
-}
-
-impl eframe::App for PaintApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Prévia de sobreposição: zerada a cada quadro; o painel de
-        // camadas a preenche de novo se o mouse estiver sobre um modo.
-        let old_preview = std::mem::take(&mut self.blend_preview);
-        // Atualização automática (v10): na 1ª abertura, verifica se o
-        // main.rs local mudou e se saiu versão nova no GitHub.
-        self.start_update_check();
-        self.poll_update_check();
-        // --- Visual PHOTOSHOP CLÁSSICO: cinza escuro, cantos quadrados ---
-        // Paleta: fundo #252525, painel #303030, borda #484848,
-        // título #383838, roxo #8B35C8, neon #C44AFF, ciano glitch #35DDEB.
-        // Roxo é o destaque principal (com moderação); ciano e magenta
-        // só aparecem em ferramentas e efeitos glitch. Nada de cantos
-        // arredondados de app moderno: raio máximo de 2px, bordas de 1px.
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = Color32::from_rgb(0x30, 0x30, 0x30);
-        visuals.panel_fill = Color32::from_rgb(0x25, 0x25, 0x25);
-        visuals.extreme_bg_color = Color32::from_rgb(0x25, 0x25, 0x25);
-        visuals.faint_bg_color = Color32::from_rgb(0x38, 0x38, 0x38);
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x48, 0x48, 0x48));
-        visuals.window_corner_radius = egui::CornerRadius::same(2);
-        visuals.menu_corner_radius = egui::CornerRadius::same(2);
-        visuals.window_shadow = egui::Shadow { offset: [0, 0], blur: 2, spread: 0, color: Color32::from_black_alpha(60) };
-        visuals.popup_shadow = egui::Shadow { offset: [0, 0], blur: 2, spread: 0, color: Color32::from_black_alpha(60) };
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(0x30, 0x30, 0x30);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0x48, 0x48, 0x48));
-        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(2);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xA3, 0xA3, 0xA3));
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x48, 0x48, 0x48);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xC4, 0x4A, 0xFF));
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(2);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(0x8B, 0x35, 0xC8);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(2);
-        visuals.widgets.open.bg_fill = Color32::from_rgb(0x8B, 0x35, 0xC8);
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.open.corner_radius = egui::CornerRadius::same(2);
-        visuals.selection.bg_fill = Color32::from_rgb(0x5A, 0x2A, 0x7A);
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xC4, 0x4A, 0xFF));
-        visuals.override_text_color = Some(Color32::from_rgb(0xD4, 0xD4, 0xD4));
-        visuals.hyperlink_color = Color32::from_rgb(0x35, 0xDD, 0xEB);
-        ctx.set_visuals(visuals);
-        ctx.set_pixels_per_point(1.0);
-        // Scrollbars finas, industriais
-        let mut style = (*ctx.style()).clone();
-        style.spacing.scroll.bar_width = 8.0;
-        style.spacing.scroll.bar_inner_margin = 1.0;
-        style.spacing.scroll.bar_outer_margin = 1.0;
-        ctx.set_style(style);
-
-        // --- Ctrl + scroll do mouse = zoom ---
-        // O egui desvia o scroll com Ctrl para `zoom_delta()` (não vai para
-        // smooth_scroll_delta, por isso a versão anterior não fazia nada).
-        let zoom_factor = ctx.input(|i| i.zoom_delta());
-        if (zoom_factor - 1.0).abs() > f32::EPSILON {
-            self.zoom = (self.zoom * zoom_factor).clamp(0.25, 8.0);
-            self.status = format!("Zoom: {:.0}%  (Ctrl+scroll para mudar)", self.zoom * 100.0);
-        }
-
-        // --- Arrastar arquivo de imagem para dentro da janela = colar como camada ---
-        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        if !dropped.is_empty() {
-            for file in dropped {
-                if let Some(path) = &file.path {
-                    let is_image = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| matches!(e.to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "tga" | "qoi" | "pnm" | "pbm" | "pgm" | "ppm" | "dds"))
-                        .unwrap_or(false);
-                    if is_image {
-                        self.paste_image_file(path);
-                    } else {
-                        self.status = format!("Arquivo arrastado não é imagem: {}", path.display());
-                    }
-                } else if let Some(bytes) = &file.bytes {
-                    match image::load_from_memory(bytes) {
-                        Ok(img) => self.paste_rgba(img.to_rgba8()),
-                        Err(e) => self.status = format!("Não consegui ler a imagem arrastada: {}", e),
-                    }
-                }
-            }
-        }
-
-        // --- Atalhos ---
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
-            self.undo();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)) {
-            self.redo();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
-            self.save_file(false);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
-            self.show_new_file = true;
-            self.new_w = DEFAULT_W as i32;
-            self.new_h = DEFAULT_H as i32;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
-            self.open_file();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::T)) {
-            self.start_transform();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V)) {
-            self.paste_from_clipboard();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C)) {
-            self.copy_to_clipboard();
-        }
-        // Atalhos dos ajustes (Photoshop): Ctrl+L níveis, Ctrl+M curvas,
-        // Ctrl+U matiz/saturação, Ctrl+B equilíbrio de cores, Ctrl+I inverter
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::L)) {
-            self.open_adjustment(Adjustment::Levels, [0.0, 1.0, 255.0, 0.0]);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::M)) {
-            self.open_adjustment(Adjustment::Curves, [1.0, 0.0, 0.0, 0.0]);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::U)) {
-            self.open_adjustment(Adjustment::HueSaturation, [0.0, 0.0, 0.0, 0.0]);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::B)) {
-            self.open_adjustment(Adjustment::ColorBalance, [0.0, 0.0, 0.0, 0.0]);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::I)) {
-            self.push_undo();
-            self.apply_adjustment(Adjustment::Invert, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
-            self.status = "Cores invertidas.".to_string();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::U)) {
-            self.push_undo();
-            self.apply_adjustment(Adjustment::Desaturate, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
-            self.status = "Dessaturado.".to_string();
-        }
-        // --- Ctrl+C / Ctrl+V: o egui-winit ENGole esses atalhos ---
-        // Ele transforma Ctrl+C em Event::Copy e Ctrl+V em Event::Paste e
-        // NUNCA entrega o Event::Key — por isso o consume_key(Key::V)
-        // nunca disparava, e só o menu Editar > Colar funcionava.
-        // Com uma IMAGEM na área de transferência, nem o Event::Paste
-        // chega (o egui só empurra Paste quando há TEXTO) — aí o Ctrl+V
-        // não gera evento nenhum. No Windows, a gente lê o teclado
-        // direto com GetAsyncKeyState para cobrir esse caso.
-        let text_focused = ctx.memory(|m| m.focused()).is_some();
-        let mut do_copy = false;
-        let mut do_paste = false;
-        ctx.input(|i| {
-            for e in &i.events {
-                match e {
-                    egui::Event::Copy => do_copy = true,
-                    egui::Event::Paste(_) => do_paste = true,
-                    _ => {}
-                }
-            }
-        });
-        if do_copy && !text_focused {
-            self.copy_to_clipboard();
-        }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                GetAsyncKeyState, VK_CONTROL, VK_V,
-            };
-            let keys_down = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0
-                && unsafe { GetAsyncKeyState(VK_V as i32) } < 0;
-            if !text_focused && (do_paste || (keys_down && !self.prev_paste_keys)) {
-                self.paste_from_clipboard();
-            }
-            self.prev_paste_keys = keys_down;
-        }
-        #[cfg(not(windows))]
-        {
-            if do_paste && !text_focused {
-                self.paste_from_clipboard();
-            }
-        }
-        if self.transform_active {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                self.commit_transform();
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.cancel_transform();
-            }
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.pen_points.clear();
-            // Laço Poligonal: Esc fecha o polígono e vira seleção
-            if self.poly_points.len() >= 3 {
-                let path = std::mem::take(&mut self.poly_points);
-                self.finish_polygon_selection(&path);
-            } else {
-                self.poly_points.clear();
-            }
-        }
-        // Enter fecha o Laço Poligonal (fora da transformação livre)
-        if !self.transform_active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-            if self.poly_points.len() >= 3 {
-                let path = std::mem::take(&mut self.poly_points);
-                self.finish_polygon_selection(&path);
-            }
-        }
-        // Delete exclui a camada ativa (como o botão 🗑 do painel)
-        if !text_focused
-            && !self.transform_active
-            && !self.show_text_dialog
-            && !self.show_gradient_editor
-            && !self.show_new_file
-            && !self.show_resize
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-        {
-            self.delete_layer();
-        }
-
-        let (cw, ch) = (self.canvas.width(), self.canvas.height());
-
-        // --- Barra de menus (Arquivo / Editar / Exibir / Imagem / Ajuda) ---
-        egui::TopBottomPanel::top("menu")
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x38, 0x38, 0x38)))
-            .show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("Arquivo", |ui| {
-                    if ui.button("🗎  Novo...\t\tCtrl+N").clicked() {
-                        self.show_new_file = true;
-                        self.new_w = DEFAULT_W as i32;
-                        self.new_h = DEFAULT_H as i32;
-                        ui.close();
-                    }
-                    if ui.button("📂  Abrir...\t\tCtrl+O").clicked() {
-                        self.open_file();
-                        ui.close();
-                    }
-                    if ui.button("💾  Salvar\t\tCtrl+S").clicked() {
-                        self.save_file(false);
-                        ui.close();
-                    }
-                    if ui.button("💾  Salvar como...").clicked() {
-                        self.save_file(true);
-                        ui.close();
-                    }
-                    if ui.button("🕘  Versões do arquivo...").clicked() {
-                        self.refresh_versions();
-                        self.show_versions = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Sair").clicked() {
-                        std::process::exit(0);
-                    }
-                });
-                ui.menu_button("Editar", |ui| {
-                    let can_undo = !self.undo.is_empty();
-                    let can_redo = !self.redo.is_empty();
-                    if ui.add_enabled(can_undo, egui::Button::new("↩  Desfazer\tCtrl+Z")).clicked() {
-                        self.undo();
-                        ui.close();
-                    }
-                    if ui.add_enabled(can_redo, egui::Button::new("↪  Refazer\tCtrl+Y")).clicked() {
-                        self.redo();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("📋  Copiar imagem\tCtrl+C").clicked() {
-                        self.copy_to_clipboard();
-                        ui.close();
-                    }
-                    if ui.button("📌  Colar imagem (Pinterest / navegador)\tCtrl+V").clicked() {
-                        self.paste_from_clipboard();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("🧹  Limpar desenho").clicked() {
-                        self.clear();
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Exibir", |ui| {
-                    if ui.button("🔍  Zoom +").clicked() {
-                        self.zoom = (self.zoom * 1.25).min(8.0);
-                        ui.close();
-                    }
-                    if ui.button("🔍  Zoom −").clicked() {
-                        self.zoom = (self.zoom / 1.25).max(0.25);
-                        ui.close();
-                    }
-                    if ui.button("🔍  Zoom 100%").clicked() {
-                        self.zoom = 1.0;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Imagem", |ui| {
-                    if ui.button("↔  Redimensionar...").clicked() {
-                        self.resize_w = cw as i32;
-                        self.resize_h = ch as i32;
-                        self.show_resize = true;
-                        ui.close();
-                    }
-                    if ui.button("↔  Transformação livre\tCtrl+T").clicked() {
-                        self.start_transform();
-                        ui.close();
-                    }
-                    if ui.button("🔄  Inverter horizontal").clicked() {
-                        self.push_undo();
-                        for layer in &mut self.layers {
-                            image::imageops::flip_horizontal_in_place(&mut layer.image);
-                        }
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("🔃  Inverter vertical").clicked() {
-                        self.push_undo();
-                        for layer in &mut self.layers {
-                            image::imageops::flip_vertical_in_place(&mut layer.image);
-                        }
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label("Estética visual — camada ativa:");
-                    if ui.button("Duotone (cor 2 → cor 1)").clicked() {
-                        self.push_undo();
-                        self.duotone();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Tritone").clicked() {
-                        self.push_undo();
-                        self.tritone();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Posterizar").clicked() {
-                        self.push_undo();
-                        self.posterize_active(4);
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Limiar").clicked() {
-                        self.push_undo();
-                        self.threshold_effect(128);
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Quantização de cores").clicked() {
-                        self.push_undo();
-                        self.color_quantize(4);
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Mapa de degradê (cor 2 → cor 1)").clicked() {
-                        self.push_undo();
-                        self.gradient_map();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Misturador de canais...").clicked() {
-                        self.open_adjustment(Adjustment::ChannelMixer, [0.0, 100.0, 0.0, 0.0]);
-                        ui.close();
-                    }
-                    if ui.button("Inversão de cor").clicked() {
-                        self.push_undo();
-                        self.invert_active();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    ui.menu_button("Canais RGB", |ui| {
-                        if ui.button("Só vermelho").clicked() {
-                            self.push_undo();
-                            self.rgb_channels(0);
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                        if ui.button("Só verde").clicked() {
-                            self.push_undo();
-                            self.rgb_channels(1);
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                        if ui.button("Só azul").clicked() {
-                            self.push_undo();
-                            self.rgb_channels(2);
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                    });
-                    if ui.button("Redução de paleta (28 cores)").clicked() {
-                        self.push_undo();
-                        self.palette_reduction();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("Dithering...").clicked() {
-                        self.show_glitch = true;
-                        ui.close();
-                    }
-                    if ui.button("Indexação de cor (Game Boy)").clicked() {
-                        self.push_undo();
-                        self.color_indexing();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Efeitos", |ui| {
-                    if ui.button("⚡  Abrir Glitch Lab...").clicked() {
-                        self.show_glitch = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("RGB Shift (aberração cromática)").clicked() {
-                        self.push_undo();
-                        let dx = self.glitch_rgb;
-                        self.rgb_shift(dx);
-                        ui.close();
-                    }
-                    if ui.button("Fatias / Tearing").clicked() {
-                        self.push_undo();
-                        let a = self.glitch_slices;
-                        self.slice_glitch(a);
-                        ui.close();
-                    }
-                    if ui.button("Ruído / Estática de TV").clicked() {
-                        self.push_undo();
-                        let a = self.glitch_noise;
-                        self.add_noise(a);
-                        ui.close();
-                    }
-                    if ui.button("Scanlines (linhas de TV)").clicked() {
-                        self.push_undo();
-                        self.scanlines_effect();
-                        ui.close();
-                    }
-                    if ui.button("Onda").clicked() {
-                        self.push_undo();
-                        self.wave_effect(8);
-                        ui.close();
-                    }
-                    if ui.button("Blocos corrompidos").clicked() {
-                        self.push_undo();
-                        let n = self.glitch_blocks;
-                        self.block_glitch(n);
-                        ui.close();
-                    }
-                    if ui.button("Pixel Sort").clicked() {
-                        self.push_undo();
-                        self.pixel_sort();
-                        ui.close();
-                    }
-                    if ui.button("Inverter cores").clicked() {
-                        self.push_undo();
-                        self.invert_active();
-                        ui.close();
-                    }
-                    if ui.button("Posterizar").clicked() {
-                        self.push_undo();
-                        self.posterize_active(4);
-                        ui.close();
-                    }
-                    if ui.button("🎲  Glitch aleatório").clicked() {
-                        self.push_undo();
-                        self.random_glitch();
-                        ui.close();
-                    }
-                    if ui.button("📼  VHS (tudo junto)").clicked() {
-                        self.push_undo();
-                        self.vhs_effect();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("🌀  Pixelar").clicked() {
-                        self.push_undo();
-                        self.pixelate(8);
-                        ui.close();
-                    }
-                    if ui.button("🌀  Redemoinho").clicked() {
-                        self.push_undo();
-                        self.swirl(120.0);
-                        ui.close();
-                    }
-                    if ui.button("🌀  Olho de peixe").clicked() {
-                        self.push_undo();
-                        self.fisheye(0.6);
-                        ui.close();
-                    }
-                    if ui.button("🌀  Derreter").clicked() {
-                        self.push_undo();
-                        self.melt();
-                        ui.close();
-                    }
-                    if ui.button("🤪  DATAMOSH").clicked() {
-                        self.push_undo();
-                        self.datamosh();
-                        ui.close();
-                    }
-                    if ui.button("🤪  Ácido").clicked() {
-                        self.push_undo();
-                        self.acid_trip();
-                        ui.close();
-                    }
-                    if ui.button("📰  Meio-tom").clicked() {
-                        self.push_undo();
-                        self.halftone(6);
-                        ui.close();
-                    }
-                    if ui.button("🌈  Solarizar").clicked() {
-                        self.push_undo();
-                        self.solarize(128);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Dithering: Floyd–Steinberg").clicked() {
-                        self.push_undo();
-                        let (pal, lv) = (self.dither_palette, self.dither_levels);
-                        self.apply_dither(DitherMode::FloydSteinberg, pal, lv);
-                        ui.close();
-                    }
-                    if ui.button("Dithering: Bayer 4×4").clicked() {
-                        self.push_undo();
-                        let (pal, lv) = (self.dither_palette, self.dither_levels);
-                        self.apply_dither(DitherMode::Bayer4, pal, lv);
-                        ui.close();
-                    }
-                    if ui.button("Dithering: Preto e branco 1-bit").clicked() {
-                        self.push_undo();
-                        let lv = self.dither_levels;
-                        self.apply_dither(DitherMode::FloydSteinberg, DitherPalette::PretoBranco, lv);
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Ajustes", |ui| {
-                    ui.label("Ajustes da camada ativa (com prévia ao vivo):");
-                    ui.separator();
-                    let items: [(Adjustment, [f32; 4], &str); 19] = [
-                        (Adjustment::BrightnessContrast, [0.0, 0.0, 0.0, 0.0], "Brilho/contraste..."),
-                        (Adjustment::Levels, [0.0, 1.0, 255.0, 0.0], "Níveis...\t\tCtrl+L"),
-                        (Adjustment::Curves, [1.0, 0.0, 0.0, 0.0], "Curvas...\t\tCtrl+M"),
-                        (Adjustment::Exposure, [0.0, 0.0, 0.0, 0.0], "Exposição..."),
-                        (Adjustment::Vibrance, [50.0, 0.0, 0.0, 0.0], "Vibração..."),
-                        (Adjustment::HueSaturation, [0.0, 0.0, 0.0, 0.0], "Matiz/saturação...\t\tCtrl+U"),
-                        (Adjustment::ColorBalance, [0.0, 0.0, 0.0, 0.0], "Equilíbrio de cores...\t\tCtrl+B"),
-                        (Adjustment::BlackWhite, [30.0, 59.0, 11.0, 0.0], "Preto e branco...\t\tCtrl+Alt+Shift+B"),
-                        (Adjustment::PhotoFilter, [50.0, 0.0, 0.0, 0.0], "Filtro de fotos..."),
-                        (Adjustment::ChannelMixer, [0.0, 100.0, 0.0, 0.0], "Misturador de canais..."),
-                        (Adjustment::ColorLookup, [0.0, 0.0, 0.0, 0.0], "Pesquisa de cores..."),
-                        (Adjustment::Posterize, [4.0, 0.0, 0.0, 0.0], "Posterizar..."),
-                        (Adjustment::Threshold, [128.0, 0.0, 0.0, 0.0], "Limiar..."),
-                        (Adjustment::GradientMap, [0.0, 0.0, 0.0, 0.0], "Mapa de degradê..."),
-                        (Adjustment::SelectiveColor, [0.0, 0.0, 0.0, 0.0], "Cor seletiva..."),
-                        (Adjustment::ShadowsHighlights, [50.0, 50.0, 0.0, 0.0], "Sombras/realces..."),
-                        (Adjustment::HdrTonize, [50.0, 0.0, 0.0, 0.0], "Tonalização HDR..."),
-                        (Adjustment::ReplaceColor, [30.0, 0.0, 0.0, 0.0], "Substituir cor..."),
-                        (Adjustment::Equalize, [0.0, 0.0, 0.0, 0.0], "Equalizar"),
-                    ];
-                    for (adj, params, label) in items {
-                        if ui.button(label).clicked() {
-                            if adj == Adjustment::Equalize {
-                                self.push_undo();
-                                self.apply_adjustment(adj, params, self.adjust_color_a, self.adjust_color_b);
-                                self.status = "Histograma equalizado.".to_string();
-                            } else {
-                                self.open_adjustment(adj, params);
-                            }
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Inverter\t\tCtrl+I").clicked() {
-                        self.push_undo();
-                        self.apply_adjustment(Adjustment::Invert, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
-                        self.status = "Cores invertidas.".to_string();
-                        ui.close();
-                    }
-                    if ui.button("Dessaturar\t\tCtrl+Shift+U").clicked() {
-                        self.push_undo();
-                        self.apply_adjustment(Adjustment::Desaturate, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
-                        self.status = "Dessaturado.".to_string();
-                        ui.close();
-                    }
-                    if ui.button("Corresponder cores...").clicked() {
-                        self.push_undo();
-                        self.apply_adjustment(Adjustment::MatchColor, [0.0; 4], self.adjust_color_a, self.adjust_color_b);
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Filtros", |ui| {
-                    ui.label("CYBER / GLITCH — camada ativa:");
-                    ui.separator();
-                    let items: [(&str, u8); 15] = [
-                        ("RGB Split", 0),
-                        ("Aberração cromática", 1),
-                        ("Datamosh", 2),
-                        ("Pixel Sort", 3),
-                        ("VHS Distortion", 4),
-                        ("Scanlines", 5),
-                        ("Ruído digital", 6),
-                        ("Deslocamento glitch", 7),
-                        ("Efeito CRT", 8),
-                        ("Corrupção de sinal", 9),
-                        ("Rasgo digital", 10),
-                        ("Distorção holográfica", 11),
-                        ("Artefatos de compressão", 12),
-                        ("Distorção de onda", 13),
-                        ("Inverter cores", 14),
-                    ];
-                    for (label, id) in items {
-                        if ui.button(label).clicked() {
-                            self.push_undo();
-                            match id {
-                                0 => self.rgb_shift(self.glitch_rgb),
-                                1 => self.chromatic_aberration(),
-                                2 => self.datamosh(),
-                                3 => self.pixel_sort(),
-                                4 => self.vhs_effect(),
-                                5 => self.scanlines_effect(),
-                                6 => self.add_noise(self.glitch_noise),
-                                7 => self.glitch_displace(),
-                                8 => self.crt_effect(),
-                                9 => self.signal_corruption(),
-                                10 => self.digital_tear(),
-                                11 => self.holographic(),
-                                12 => self.compression_artifacts(),
-                                13 => self.wave_effect(8),
-                                _ => self.invert_active(),
-                            }
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                    }
-                });
-                ui.menu_button("Texturas", |ui| {
-                    ui.label("GRUNGE — camada ativa:");
-                    ui.separator();
-                    let items: [(&str, u8); 15] = [
-                        ("Grunge Overlay", 0),
-                        ("Concreto", 1),
-                        ("Papel sujo", 2),
-                        ("Arranhões", 3),
-                        ("Poeira e detritos", 4),
-                        ("Ferrugem", 5),
-                        ("Grão de filme", 6),
-                        ("Xerox", 7),
-                        ("Fotocópia", 8),
-                        ("Tinta borrada", 9),
-                        ("Meio-tom", 10),
-                        ("Textura de ruído", 11),
-                        ("Bordas desgastadas", 12),
-                        ("Impressão vintage", 13),
-                        ("Papel queimado", 14),
-                    ];
-                    for (label, id) in items {
-                        if ui.button(label).clicked() {
-                            self.push_undo();
-                            match id {
-                                0 => self.grunge_overlay(),
-                                1 => self.concrete_texture(),
-                                2 => self.dirty_paper(),
-                                3 => self.scratches(),
-                                4 => self.dust_debris(),
-                                5 => self.rust_texture(),
-                                6 => self.film_grain(),
-                                7 => self.xerox_effect(),
-                                8 => self.photocopy(),
-                                9 => self.ink_bleed(),
-                                10 => self.halftone(6),
-                                11 => self.add_noise(40),
-                                12 => self.distressed_edges(),
-                                13 => self.vintage_print(),
-                                _ => self.paper_burn(),
-                            }
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                    }
-                });
-                ui.menu_button("Distorcer", |ui| {
-                    ui.label("EXPERIMENTAL — camada ativa:");
-                    ui.separator();
-                    let items: [(&str, u8); 14] = [
-                        ("Warp", 0),
-                        ("Liquify", 1),
-                        ("Derreter", 2),
-                        ("Redemoinho", 3),
-                        ("Deslocar", 4),
-                        ("Olho de peixe", 5),
-                        ("Fragmentar", 6),
-                        ("Estilhaçar", 7),
-                        ("Esticar", 8),
-                        ("Onda", 9),
-                        ("Ondulação", 10),
-                        ("Perspectiva glitch", 11),
-                        ("Aleatório", 12),
-                        ("Databending", 13),
-                    ];
-                    for (label, id) in items {
-                        if ui.button(label).clicked() {
-                            self.push_undo();
-                            match id {
-                                0 => self.warp(),
-                                1 => self.liquify(),
-                                2 => self.melt(),
-                                3 => self.swirl(120.0),
-                                4 => self.glitch_displace(),
-                                5 => self.fisheye(0.6),
-                                6 => self.fragment(),
-                                7 => self.shatter(),
-                                8 => self.stretch(),
-                                9 => self.wave_effect(8),
-                                10 => self.ripple(8.0, 0.05),
-                                11 => self.perspective_glitch(),
-                                12 => self.random_glitch(),
-                                _ => self.databending(),
-                            }
-                            self.texture_dirty = true;
-                            ui.close();
-                        }
-                    }
-                });
-                ui.menu_button("Camadas", |ui| {
-                    if ui.button("＋  Nova camada").clicked() {
-                        self.add_layer();
-                        ui.close();
-                    }
-                    if ui.button("⧉  Duplicar camada").clicked() {
-                        self.duplicate_layer();
-                        ui.close();
-                    }
-                    if ui.button("🗑  Excluir camada").clicked() {
-                        self.delete_layer();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("↑  Mover camada para cima").clicked() {
-                        self.move_layer(true);
-                        ui.close();
-                    }
-                    if ui.button("↓  Mover camada para baixo").clicked() {
-                        self.move_layer(false);
-                        ui.close();
-                    }
-                    if ui.button("⬇  Mesclar com a de baixo").clicked() {
-                        self.merge_down();
-                        ui.close();
-                    }
-                    if ui.button("⬤  Achatar imagem").clicked() {
-                        self.flatten_layers();
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.show_layer_outline, "Mostrar contorno da camada ativa");
-                    ui.separator();
-                    ui.label("Camadas grunge / glitch:");
-                    if ui.button("☠  Camada Glitch").clicked() {
-                        self.glitch_layer();
-                        ui.close();
-                    }
-                    if ui.button("🎚  Camada de ajuste").clicked() {
-                        self.adjustment_layer();
-                        ui.close();
-                    }
-                    if ui.button("▨  Camada de textura").clicked() {
-                        self.texture_layer();
-                        ui.close();
-                    }
-                    if ui.button("📺  Camada de ruído").clicked() {
-                        self.noise_layer();
-                        ui.close();
-                    }
-                    if ui.button("↔  Camada de deslocamento").clicked() {
-                        self.displacement_layer();
-                        ui.close();
-                    }
-                    if ui.button("📼  Camada de scanlines").clicked() {
-                        self.scanline_layer();
-                        ui.close();
-                    }
-                    ui.menu_button("Modos de sobreposição", |ui| {
-                        for (mode, label) in [
-                            (BlendMode::Normal, "Normal"),
-                            (BlendMode::Dissolve, "Dissolver"),
-                            (BlendMode::Darken, "Escurecer"),
-                            (BlendMode::Multiply, "Multiplicar"),
-                            (BlendMode::ColorBurn, "Subexpor cor"),
-                            (BlendMode::LinearBurn, "Subexpor linear"),
-                            (BlendMode::DarkerColor, "Cor mais escura"),
-                            (BlendMode::Lighten, "Clarear"),
-                            (BlendMode::Screen, "Tela"),
-                            (BlendMode::ColorDodge, "Superexpor cor"),
-                            (BlendMode::LinearDodge, "Superexpor linear"),
-                            (BlendMode::LighterColor, "Cor mais clara"),
-                            (BlendMode::Overlay, "Sobrepor"),
-                            (BlendMode::SoftLight, "Luz suave"),
-                            (BlendMode::HardLight, "Luz direta"),
-                            (BlendMode::VividLight, "Luz brilhante"),
-                            (BlendMode::LinearLight, "Luz linear"),
-                            (BlendMode::PinLight, "Luz do pino"),
-                            (BlendMode::HardMix, "Mistura sólida"),
-                            (BlendMode::Difference, "Diferença"),
-                            (BlendMode::Exclusion, "Exclusão"),
-                            (BlendMode::Subtract, "Subtrair"),
-                            (BlendMode::Divide, "Divisão"),
-                            (BlendMode::Hue, "Matiz"),
-                            (BlendMode::Saturation, "Saturação"),
-                            (BlendMode::Color, "Cor"),
-                            (BlendMode::Luminosity, "Luminosidade"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                self.push_undo();
-                                self.layers[self.active_layer].blend = mode;
-                                self.texture_dirty = true;
-                                self.status = format!("Sobreposição: {}.", label);
-                                ui.close();
-                            }
-                        }
-                    });
-                    if ui.button("💥  Corromper camada").clicked() {
-                        self.layer_corruption();
-                        ui.close();
-                    }
-                    if ui.button("🎲  Aleatorizar camada").clicked() {
-                        self.push_undo();
-                        self.random_glitch();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                    if ui.button("💥  Mesclar com glitch").clicked() {
-                        self.merge_glitch();
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Tipo", |ui| {
-                    ui.label("Tipografia underground — clique na tela para digitar:");
-                    ui.separator();
-                    let items: [(TextMode, &str); 9] = [
-                        (TextMode::Distressed, "Tipografia desgastada"),
-                        (TextMode::Glitch, "Texto glitch"),
-                        (TextMode::Pixel, "Tipografia pixel"),
-                        (TextMode::Liquid, "Texto líquido"),
-                        (TextMode::Outline, "Contorno"),
-                        (TextMode::Noise, "Preenchimento com ruído"),
-                        (TextMode::Displace, "Deslocamento de texto"),
-                        (TextMode::Vertical, "Texto vertical"),
-                        (TextMode::Broken, "Glifos quebrados"),
-                    ];
-                    for (mode, label) in items {
-                        if ui.button(label).clicked() {
-                            self.text_mode = mode;
-                            self.tool = Tool::Text;
-                            self.status = format!("Texto ({}): clique na tela para digitar.", mode.name());
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Texto ASCII (imagem vira caracteres)").clicked() {
-                        self.push_undo();
-                        self.ascii_effect();
-                        self.texture_dirty = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Ajuda", |ui| {
-                    if ui.button("ℹ  Sobre o Paint XP").clicked() {
-                        self.show_about = true;
-                        ui.close();
-                    }
-                    if ui.button("Verificar atualizações...").clicked() {
-                        self.check_update_now();
-                        ui.close();
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{}%  •  {}x{}", (self.zoom * 100.0) as i32, cw, ch));
-                });
-            });
-        });
-
-        // --- Barra de opções (estilo Photoshop, acima do canvas) ---
-        // Tamanho, cores e preenchimento da ferramenta ativa moram aqui;
-        // a barra lateral fica só com as ferramentas.
-        egui::TopBottomPanel::top("options")
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x30, 0x30, 0x30)).inner_margin(egui::Margin::symmetric(6, 2)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(0xC4, 0x4A, 0xFF), self.tool.name());
-                    ui.separator();
-                    ui.label("Tamanho:");
-                    ui.add(egui::Slider::new(&mut self.brush_size, 1..=20).text("px"));
-                    ui.separator();
-                    ui.label("Cor 1:");
-                    ui.color_edit_button_srgba(&mut self.fg);
-                    ui.label("Cor 2:");
-                    ui.color_edit_button_srgba(&mut self.bg);
-                    ui.separator();
-                    ui.checkbox(&mut self.filled, "Preenchido");
-                    ui.separator();
-                    // Opções da ferramenta ativa (como no Photoshop)
-                    if self.tool == Tool::Gradient {
-                        if ui.button("🎨  Gradiente...").clicked() {
-                            self.show_gradient_editor = true;
-                        }
-                        ui.separator();
-                    }
-                    if self.tool == Tool::Shapes {
-                        ui.label("Forma:");
-                        egui::ComboBox::from_id_salt("shape_kind")
-                            .selected_text(self.shape_kind.name())
-                            .show_ui(ui, |ui| {
-                                for k in [
-                                    ShapeKind::Retangulo,
-                                    ShapeKind::Elipse,
-                                    ShapeKind::Triangulo,
-                                    ShapeKind::Losango,
-                                    ShapeKind::Estrela,
-                                ] {
-                                    ui.selectable_value(&mut self.shape_kind, k, k.name());
-                                }
-                            });
-                        ui.separator();
-                    }
-                    let mut zoom_pct = (self.zoom * 100.0) as i32;
-                    ui.label("Zoom:");
-                    if ui.add(egui::Slider::new(&mut zoom_pct, 25..=800).text("%")).changed() {
-                        self.zoom = zoom_pct as f32 / 100.0;
-                    }
-                    ui.separator();
-                    ui.label(match self.tool {
-                        Tool::CloneStamp | Tool::HealingBrush | Tool::CloneGlitch => "Alt+clique define a origem.",
-                        Tool::Text => "Clique na tela para digitar.",
-                        Tool::VerticalText => "Clique na tela para digitar na vertical.",
-                        Tool::Pen => "Clique para o próximo ponto (Esc termina).",
-                        Tool::PolyLasso => "Clique para o próximo ponto (Esc/Enter fecha a seleção).",
-                        Tool::PathSelect => "Clique num objeto para selecionar e arrastar.",
-                        Tool::Hand => "Arraste para rolar a tela.",
-                        Tool::ZoomTool => "Clique aproxima, Alt+clique afasta.",
-                        Tool::Move => "Arraste para mover a camada ativa.",
-                        Tool::Lasso => "Desenhe um laço ao redor da área.",
-                        Tool::MagicWand => "Clique numa cor para selecionar áreas parecidas.",
-                        Tool::QuickSelect => "Pinte sobre o objeto para selecionar.",
-                        Tool::ObjectSelect => "Clique no objeto para selecionar.",
-                        Tool::Crop => "Arraste um retângulo para cortar.",
-                        Tool::Gradient => "Arraste na tela para aplicar o gradiente.",
-                        Tool::Shapes => "Arraste na tela para desenhar a forma.",
-                        Tool::HistoryBrush => "Pinte para restaurar o estado anterior.",
-                        Tool::Sponge => "Pinte para saturar (Alt = dessaturar).",
-                        Tool::WarpBrush => "Arraste para empurrar os pixels.",
-                        Tool::EllipseSelect => "Arraste para selecionar uma elipse.",
-                        Tool::Select => "Arraste para selecionar um retângulo.",
-                        _ => "Botão esquerdo usa a cor 1, o direito usa a cor 2.",
-                    });
-                });
-            });
-
-        // --- Caixa de ferramentas (esquerda, como no XP) ---
-        egui::SidePanel::left("tools")
-            .resizable(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x2B, 0x2B, 0x2B)))
-            .default_width(80.0)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(0x38, 0x38, 0x38))
-                    .inner_margin(egui::Margin::symmetric(4, 2))
-                    .show(ui, |ui| {
-                        ui.colored_label(Color32::from_rgb(0x8B, 0x35, 0xC8), "☠  FERRAMENTAS");
-                    });
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                self.tool_group(ui, "tool_grid_move", Some("Mover e seleção"), &[Tool::Move, Tool::Select, Tool::EllipseSelect, Tool::Lasso, Tool::PolyLasso, Tool::MagicWand, Tool::QuickSelect, Tool::ObjectSelect, Tool::Crop, Tool::PathSelect]);
-                self.tool_group(ui, "tool_grid_paint", Some("Pintura"), &[Tool::Picker, Tool::Brush, Tool::Pencil, Tool::Eraser, Tool::HealingBrush, Tool::CloneStamp, Tool::HistoryBrush, Tool::Blur, Tool::Sharpen, Tool::Smudge, Tool::Gradient, Tool::Fill, Tool::Dodge, Tool::Burn, Tool::Sponge]);
-                self.tool_group(ui, "tool_grid_draw", Some("Desenho e texto"), &[Tool::Pen, Tool::Text, Tool::VerticalText, Tool::Shapes, Tool::Line]);
-                ui.colored_label(Color32::from_rgb(0xC4, 0x4A, 0xFF), "☠  Glitch / Cyber");
-                self.tool_group(ui, "tool_grid_glitch", None, &[Tool::RgbSplitBrush, Tool::Glitch, Tool::PixelSortBrush, Tool::DisplaceBrush, Tool::NoiseBrush, Tool::GrungeBrush, Tool::DitherBrush, Tool::CloneGlitch, Tool::WarpBrush]);
-                self.tool_group(ui, "tool_grid_view", Some("Vista"), &[Tool::ZoomTool, Tool::Hand]);
-                ui.separator();
-                // Amostras cor 1 / cor 2 no pé da barra, como no Photoshop
-                ui.label("Cor 1 / Cor 2:");
-                ui.horizontal(|ui| {
-                    ui.color_edit_button_srgba(&mut self.fg);
-                    ui.color_edit_button_srgba(&mut self.bg);
-                });
-                if ui.button("🎨 Editar cor...").clicked() {
-                    self.show_color_editor = true;
-                }
-                // ---- GRUNGE RÁPIDO (pedido do Victor) ----
-                ui.separator();
-                ui.colored_label(Color32::from_rgb(0x8B, 0x35, 0xC8), "☠  GRUNGE RÁPIDO");
-                ui.label("Um clique, um efeito
-na camada ativa:");
-                for g in ["Grunge", "Ferrugem", "Arranhões", "Poeira", "Papel sujo", "Xerox", "Rasgo", "Queimado"] {
-                    if ui.button(g).clicked() {
-                        self.push_undo();
-                        match g {
-                            "Grunge" => self.grunge_overlay(),
-                            "Ferrugem" => self.rust_texture(),
-                            "Arranhões" => self.scratches(),
-                            "Poeira" => self.dust_debris(),
-                            "Papel sujo" => self.dirty_paper(),
-                            "Xerox" => self.xerox_effect(),
-                            "Rasgo" => self.digital_tear(),
-                            _ => self.paper_burn(),
-                        }
-                        self.texture_dirty = true;
-                    }
-                }
-                ui.label("☠ Pincel Grunge
-desenha manchas.");
-                });
-            });
-
-        // --- Painel de camadas (direita, estilo Photoshop) ---
-        // Abas Camadas/Canais, filtro Tipo, modo/opacidade/preenchimento,
-        // miniatura em cada linha, prévia da camada ativa e arrastar
-        // manual (linha de inserção segue o mouse).
-        egui::SidePanel::right("layers")
-            .resizable(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x30, 0x30, 0x30)))
-            .default_width(240.0)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(0x38, 0x38, 0x38))
-                    .inner_margin(egui::Margin::symmetric(4, 2))
-                    .show(ui, |ui| {
-                        ui.colored_label(Color32::from_rgb(0xD4, 0xD4, 0xD4), "CAMADAS");
-                    });
-                ui.separator();
-                // Abas (como no Photoshop: Camadas | Canais | ...)
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(self.panel_tab == PanelTab::Camadas, "Camadas").clicked() {
-                        self.panel_tab = PanelTab::Camadas;
-                    }
-                    if ui.selectable_label(self.panel_tab == PanelTab::Canais, "Canais").clicked() {
-                        self.panel_tab = PanelTab::Canais;
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.panel_tab {
-                        PanelTab::Canais => {
-                            ui.colored_label(
-                                Color32::from_rgb(0x8B, 0x35, 0xC8),
-                                "CANAIS — clique p/ ver só um na tela",
-                            );
-                            ui.separator();
-                            let chans: [(usize, &str, Option<usize>); 4] = [
-                                (3, "RGB", None),
-                                (0, "Vermelho", Some(0)),
-                                (1, "Verde", Some(1)),
-                                (2, "Azul", Some(2)),
-                            ];
-                            for (thumb_i, name, preview) in chans {
-                                let selected = self.channel_preview == preview;
-                                let row = ui.horizontal(|ui| {
-                                    let eye = if selected { "👁" } else { "🚫" };
-                                    ui.label(eye);
-                                    if let Some(t) = self.channel_thumbs.get(thumb_i) {
-                                        ui.add(egui::Image::new(t).max_size(egui::vec2(36.0, 36.0)));
-                                    }
-                                    let _ = ui.selectable_label(selected, name);
-                                });
-                                if row.response.clicked() {
-                                    self.channel_preview = preview;
-                                    self.texture_dirty = true;
-                                    self.status = match preview {
-                                        None => "Canal RGB (normal).".to_string(),
-                                        Some(c) => format!("Vendo só o canal {}.", ["vermelho", "verde", "azul"][c]),
-                                    };
-                                }
-                            }
-                            ui.separator();
-                            ui.label("A prévia de canal é só na tela —\nsalvar e copiar usam o RGB.");
-                        }
-                        PanelTab::Camadas => {
-                            // Filtro por tipo (como no Photoshop)
-                            ui.horizontal(|ui| {
-                                ui.label("Tipo:");
-                                let cur = match self.layer_filter {
-                                    None => "Todas",
-                                    Some(k) => k.label(),
-                                };
-                                egui::ComboBox::from_id_salt("layer_kind_filter")
-                                    .selected_text(cur)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(self.layer_filter.is_none(), "Todas").clicked() {
-                                            self.layer_filter = None;
-                                        }
-                                        for k in [LayerKind::Imagem, LayerKind::Ajuste, LayerKind::Texto, LayerKind::Forma, LayerKind::Objeto] {
-                                            if ui.selectable_label(self.layer_filter == Some(k), k.label()).clicked() {
-                                                self.layer_filter = Some(k);
-                                            }
-                                        }
-                                    });
-                                for (k, icon) in [
-                                    (LayerKind::Imagem, "🖼"),
-                                    (LayerKind::Ajuste, "🎚"),
-                                    (LayerKind::Texto, "T"),
-                                    (LayerKind::Forma, "▭"),
-                                    (LayerKind::Objeto, "◈"),
-                                ] {
-                                    let sel = self.layer_filter == Some(k);
-                                    if ui
-                                        .add(egui::Button::new(icon).selected(sel).min_size(egui::vec2(20.0, 20.0)))
-                                        .on_hover_text(k.label())
-                                        .clicked()
-                                    {
-                                        self.layer_filter = if sel { None } else { Some(k) };
-                                    }
-                                }
-                            });
-                            if !self.layers.is_empty() {
-                                let idx = self.active_layer.min(self.layers.len() - 1);
-                                // Modo de sobreposição + Opacidade.
-                                // Menu com rolagem em vez de ComboBox: a lista
-                                // tem 27 modos e o ComboBox não deixava clicar
-                                // nos itens de baixo (sem rolagem).
-                                ui.horizontal(|ui| {
-                                    let mut blend = self.layers[idx].blend;
-                                    ui.menu_button(blend.name(), |ui| {
-                                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                                            for m in BlendMode::all() {
-                                                let resp = ui.selectable_value(&mut blend, m, m.name());
-                                                if resp.hovered() && self.blend_preview != Some(m) {
-                                                    self.blend_preview = Some(m);
-                                                    self.texture_dirty = true;
-                                                }
-                                                if resp.clicked() {
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    });
-                                    if blend != self.layers[idx].blend {
-                                        self.layers[idx].blend = blend;
-                                        self.texture_dirty = true;
-                                    }
-                                    ui.label("Opacidade:");
-                                    let mut pct = (self.layers[idx].opacity * 100.0).round() as i32;
-                                    if ui.add(egui::DragValue::new(&mut pct).range(0..=100).suffix("%")).changed() {
-                                        self.layers[idx].opacity = pct as f32 / 100.0;
-                                        self.texture_dirty = true;
-                                    }
-                                });
-                                // Cadeado + Preenchimento
-                                ui.horizontal(|ui| {
-                                    let locked = self.layers[idx].locked;
-                                    if ui
-                                        .small_button(if locked { "🔒" } else { "🔓" })
-                                        .on_hover_text(if locked { "Camada trancada — clique p/ destravar" } else { "Trancar camada" })
-                                        .clicked()
-                                    {
-                                        self.layers[idx].locked = !locked;
-                                        self.status = if locked { "Camada destravada.".to_string() } else { "Camada trancada (não desenha nem move).".to_string() };
-                                    }
-                                    ui.label("Preenchimento:");
-                                    let mut fpct = (self.layers[idx].fill * 100.0).round() as i32;
-                                    if ui.add(egui::DragValue::new(&mut fpct).range(0..=100).suffix("%")).changed() {
-                                        self.layers[idx].fill = fpct as f32 / 100.0;
-                                        self.texture_dirty = true;
-                                    }
-                                });
-                                if let Some(m) = self.blend_preview {
-                                    ui.colored_label(
-                                        Color32::from_rgb(0x35, 0xDD, 0xEB),
-                                        format!("👁 Prévia ao vivo: {} — clique para aplicar.", m.name()),
-                                    );
-                                }
-                            }
-                            ui.separator();
-                            // Lista: de cima para baixo (a última da lista é o Fundo).
-                            // Arrastar pela alça ⠿ ou pela miniatura reordena; a linha
-                            // neon mostra onde a camada vai cair. Com o filtro Tipo
-                            // ativo, o arrastar fica desligado (a ordem ficaria ambígua).
-                            self.layer_row_rects.clear();
-                            let n = self.layers.len();
-                            let filtering = self.layer_filter.is_some();
-                            for rev in 0..n {
-                                let i = n - 1 - rev;
-                                if let Some(f) = self.layer_filter {
-                                    if self.layers[i].kind() != f {
-                                        continue;
-                                    }
-                                }
-                                let (name, visible, is_active, blend) = (
-                                    self.layers[i].name.clone(),
-                                    self.layers[i].visible,
-                                    i == self.active_layer,
-                                    self.layers[i].blend,
-                                );
-                                let frame = egui::Frame::new()
-                                    .fill(if is_active {
-                                        Color32::from_rgb(0x5A, 0x2A, 0x7A)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .inner_margin(egui::Margin::same(1));
-                                let inner = frame.show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        // Alça de arrastar
-                                        let (hrect, hresp) = ui.allocate_exact_size(egui::vec2(12.0, 36.0), egui::Sense::click_and_drag());
-                                        ui.painter().text(
-                                            hrect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "⠿",
-                                            egui::FontId::default(),
-                                            Color32::from_gray(150),
-                                        );
-                                        let eye = if visible { "👁" } else { "🚫" };
-                                        if ui.small_button(eye).clicked() {
-                                            self.layers[i].visible = !visible;
-                                            self.texture_dirty = true;
-                                        }
-                                        let tresp = if let Some(t) = self.layer_thumbs.get(i) {
-                                            ui.add(
-                                                egui::Image::new(t)
-                                                    .max_size(egui::vec2(36.0, 36.0))
-                                                    .sense(egui::Sense::click_and_drag()),
-                                            )
-                                        } else {
-                                            ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover()).1
-                                        };
-                                        if ui.selectable_label(is_active, &name).clicked() {
-                                            self.active_layer = i;
-                                            self.status = format!("Camada ativa: {}.", name);
-                                        }
-                                        // Modo de sobreposição (só quando não é Normal, como no Photoshop)
-                                        if blend != BlendMode::Normal {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.colored_label(Color32::from_gray(150), blend.name());
-                                            });
-                                        }
-                                        (hresp, tresp)
-                                    })
-                                });
-                                let row_rect = inner.response.rect;
-                                self.layer_row_rects.push((i, row_rect));
-                                let (hresp, tresp) = inner.inner.inner;
-                                if !filtering && (hresp.drag_started() || tresp.drag_started()) {
-                                    self.layer_drag = Some(i);
-                                }
-                            }
-                            if filtering {
-                                ui.label("Filtro ativo — limpe o Tipo\npara reordenar as camadas.");
-                            }
-                            // Linha de inserção + destaque da camada arrastada
-                            if let Some(from) = self.layer_drag {
-                                if let Some(y) = ctx.input(|i| i.pointer.hover_pos()).map(|p| p.y) {
-                                    if let Some(line_y) = self.layer_drop_line_y(y) {
-                                        let x0 = self.layer_row_rects.first().map(|(_, r)| r.left()).unwrap_or(0.0);
-                                        let x1 = self.layer_row_rects.first().map(|(_, r)| r.right()).unwrap_or(0.0);
-                                        ui.painter().line_segment(
-                                            [egui::Pos2::new(x0, line_y), egui::Pos2::new(x1, line_y)],
-                                            egui::Stroke::new(2.0_f32, Color32::from_rgb(0xC4, 0x4A, 0xFF)),
-                                        );
-                                    }
-                                    if let Some((_, r)) = self.layer_row_rects.iter().find(|(idx, _)| *idx == from) {
-                                        ui.painter().rect_stroke(
-                                            *r,
-                                            1.0,
-                                            egui::Stroke::new(1.0_f32, Color32::from_rgb(0xC4, 0x4A, 0xFF)),
-                                            egui::StrokeKind::Middle,
-                                        );
-                                    }
-                                    self.layer_drag_target = self.layer_drop_target(from, y);
-                                }
-                            }
-                            ui.separator();
-                            // Barra de botões embaixo (como no Photoshop)
-                            ui.horizontal(|ui| {
-                                if ui.button("＋ Nova").clicked() {
-                                    self.add_layer();
-                                }
-                                if ui.button("⧉").on_hover_text("Duplicar camada").clicked() {
-                                    self.duplicate_layer();
-                                }
-                                if ui.button("🗑").on_hover_text("Excluir camada").clicked() {
-                                    self.delete_layer();
-                                }
-                                if ui.button("↑").on_hover_text("Mover para cima").clicked() {
-                                    self.move_layer(true);
-                                }
-                                if ui.button("↓").on_hover_text("Mover para baixo").clicked() {
-                                    self.move_layer(false);
-                                }
-                                if ui.button("Mesclar ↓").clicked() {
-                                    self.merge_down();
-                                }
-                                if ui.button("Achatar").clicked() {
-                                    self.flatten_layers();
-                                }
-                            });
-                            ui.separator();
-                            // Prévia da camada ativa (a imagem dela, maior)
-                            if !self.layers.is_empty() {
-                                let idx = self.active_layer.min(self.layers.len() - 1);
-                                ui.colored_label(Color32::from_rgb(0x8B, 0x35, 0xC8), "PRÉVIA DA CAMADA ATIVA");
-                                if let Some(tex) = &self.layer_preview_tex {
-                                    let (lw, lh) = (self.layers[idx].image.width(), self.layers[idx].image.height());
-                                    egui::Frame::new()
-                                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(0x48, 0x48, 0x48)))
-                                        .inner_margin(egui::Margin::same(2))
-                                        .show(ui, |ui| {
-                                            ui.add(egui::Image::new(tex).max_size(egui::vec2(200.0, 140.0)));
-                                        });
-                                    ui.label(format!("{} — {}x{} px", self.layers[idx].name, lw, lh));
-                                }
-                                ui.label("Camada ativa:");
-                                let mut name = self.layers[idx].name.clone();
-                                if ui.text_edit_singleline(&mut name).changed() {
-                                    self.layers[idx].name = name;
-                                }
-                                ui.label(format!("{} camada(s) — a de cima desenha por último.", n));
-                            }
-                        }
-                    }
-                });
-                // Soltar o botão do mouse confirma o arrastar de camada.
-                if let Some(from) = self.layer_drag {
-                    if ctx.input(|i| i.pointer.any_released()) {
-                        if let Some(to) = self.layer_drag_target {
-                            if to != from {
-                                self.reorder_layer(from, to);
-                            }
-                        }
-                        self.layer_drag = None;
-                        self.layer_drag_target = None;
-                    }
-                }
-            });
-
-        // --- Paleta de cores + barra de status (embaixo) ---
-        egui::TopBottomPanel::bottom("palette_status")
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x30, 0x30, 0x30)))
-            .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // Caixinhas cor 1 / cor 2, como no Paint original
-                let (fg_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                ui.painter().rect_filled(fg_rect, 2.0, self.fg);
-                ui.painter().rect_stroke(fg_rect, 2.0, egui::Stroke::new(1.0_f32, Color32::BLACK), egui::StrokeKind::Middle);
-                let (bg_rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                ui.painter().rect_filled(bg_rect, 2.0, self.bg);
-                ui.painter().rect_stroke(bg_rect, 2.0, egui::Stroke::new(1.0_f32, Color32::BLACK), egui::StrokeKind::Middle);
-                ui.separator();
-                for c in xp_palette() {
-                    let btn = egui::Button::new("").fill(c).min_size(egui::vec2(20.0, 20.0));
-                    if ui.add(btn).clicked() {
-                        self.fg = c;
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{} — {}x{} — {:.0}%", self.tool.name(), cw, ch, self.zoom * 100.0));
-                });
-            });
-        });
-
-        // Se a prévia acabou (o menu de modos fechou ou o mouse saiu),
-        // volta a mostrar o modo real da camada.
-        if old_preview.is_some() && self.blend_preview.is_none() {
-            self.texture_dirty = true;
-        }
-        if self.texture_dirty || self.texture.is_none() || self.preview_active != self.active_layer || self.layer_thumbs.len() != self.layers.len() {
-            self.update_texture(ctx);
-        }
-        let tex_id = self.texture.as_ref().map(|t| t.id());
-
-        // --- Tela de desenho (centro) ---
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(0x25, 0x25, 0x25)))
-            .show(ctx, |ui| {
-            egui::ScrollArea::both().scroll_source(egui::containers::scroll_area::ScrollSource { drag: self.tool == Tool::Hand, ..Default::default() }).show(ui, |ui| {
-                let size = egui::vec2(cw as f32 * self.zoom, ch as f32 * self.zoom);
-                // Prancheta centralizada (como no Photoshop): quando a tela
-                // cabe no painel, ela fica no meio; quando é maior, rola a
-                // partir do topo/esquerda como antes.
-                let avail = ui.available_size();
-                let pad_x = ((avail.x - size.x) / 2.0).max(0.0);
-                let pad_y = ((avail.y - size.y) / 2.0).max(0.0);
-                if pad_y > 0.0 {
-                    ui.add_space(pad_y);
-                }
-                let (rect, response) = ui
-                    .horizontal(|ui| {
-                        if pad_x > 0.0 {
-                            ui.add_space(pad_x);
-                        }
-                        ui.allocate_exact_size(size, egui::Sense::click_and_drag())
-                    })
-                    .inner;
-                if let Some(id) = tex_id {
-                    ui.painter().image(
-                        id,
-                        rect,
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(140)), egui::StrokeKind::Middle);
-
-                // --- Contorno do objeto selecionado (camada ativa) ---
-                // Retângulo ciano ao redor do conteúdo + alças nos cantos
-                // e no meio das bordas, como os controles de transformação
-                // do Photoshop.
-                if self.show_layer_outline {
-                    if let Some((bx0, by0, bx1, by1)) = self.active_layer_bbox {
-                        let cyan = Color32::from_rgb(0x35, 0xDD, 0xEB);
-                        let p0 = rect.min + egui::vec2(bx0 as f32 * self.zoom, by0 as f32 * self.zoom);
-                        let p1 = rect.min + egui::vec2((bx1 + 1) as f32 * self.zoom, (by1 + 1) as f32 * self.zoom);
-                        let outline_rect = egui::Rect::from_min_max(p0, p1);
-                        ui.painter().rect_stroke(outline_rect, 0.0, egui::Stroke::new(1.0_f32, cyan), egui::StrokeKind::Middle);
-                        for hx in [0.0, 0.5, 1.0] {
-                            for hy in [0.0, 0.5, 1.0] {
-                                if (hx - 0.5_f32).abs() < 0.01 && (hy - 0.5_f32).abs() < 0.01 {
-                                    continue;
-                                }
-                                let hp = egui::Pos2::new(
-                                    outline_rect.min.x + outline_rect.width() * hx,
-                                    outline_rect.min.y + outline_rect.height() * hy,
-                                );
-                                let hr = egui::Rect::from_center_size(hp, egui::vec2(6.0, 6.0));
-                                ui.painter().rect_filled(hr, 1.0, Color32::WHITE);
-                                ui.painter().rect_stroke(hr, 1.0, egui::Stroke::new(1.0_f32, cyan), egui::StrokeKind::Middle);
-                            }
-                        }
-                    }
-                }
-
-                // Sobreposição visual: scanlines + barra de glitch animada (não grava na imagem)
-                if self.show_scanlines || self.live_glitch {
-                    for y in (0..ch).step_by(3) {
-                        ui.painter().line_segment(
-                            [
-                                rect.min + egui::vec2(0.0, y as f32 * self.zoom),
-                                rect.min + egui::vec2(cw as f32 * self.zoom, y as f32 * self.zoom),
-                            ],
-                            egui::Stroke::new(1.0_f32, Color32::from_black_alpha(50)),
-                        );
-                    }
-                }
-                if self.live_glitch {
-                    ctx.request_repaint();
-                    let t = ctx.input(|i| i.time);
-                    let gy = ((t * 0.37) % 1.0) as f32 * ch as f32;
-                    let bar = egui::Rect::from_min_max(
-                        rect.min + egui::vec2(0.0, gy * self.zoom),
-                        rect.min + egui::vec2(cw as f32 * self.zoom, (gy + 14.0) * self.zoom),
-                    );
-                    ui.painter().rect_filled(bar, 0.0, Color32::from_rgba_premultiplied(255, 0, 120, 40));
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            rect.min + egui::vec2(0.0, ((gy + 200.0) % ch as f32) * self.zoom),
-                            rect.min + egui::vec2(cw as f32 * self.zoom, ((gy + 206.0) % ch as f32) * self.zoom),
-                        ),
-                        0.0,
-                        Color32::from_rgba_premultiplied(0, 255, 255, 35),
-                    );
-                }
-
-                // Seleção: retângulo tracejado azul
-                if let Some((x0, y0, x1, y1)) = self.selection {
-                    let r = egui::Rect::from_min_max(
-                        rect.min + egui::vec2(x0 as f32 * self.zoom, y0 as f32 * self.zoom),
-                        rect.min + egui::vec2((x1 + 1) as f32 * self.zoom, (y1 + 1) as f32 * self.zoom),
-                    );
-                    ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(49, 106, 197)), egui::StrokeKind::Middle);
-                }
-
-                if response.hovered() {
-                    if let Some(p) = response.hover_pos() {
-                        let (x, y) = self.canvas_pos(rect, p);
-                        if self.in_bounds(x, y) {
-                            self.status = format!("{} — x: {}  y: {}  •  {}x{}", self.tool.name(), x, y, cw, ch);
-                        }
-                    }
-                }
-
-                // --- Caixa da transformação livre (Ctrl+T) ---
-                if self.transform_active {
-                    let (tx0, ty0, tx1, ty1) = self.transform_rect;
-                    let tr = egui::Rect::from_min_max(
-                        rect.min + egui::vec2(tx0 as f32 * self.zoom, ty0 as f32 * self.zoom),
-                        rect.min + egui::vec2(tx1 as f32 * self.zoom, ty1 as f32 * self.zoom),
-                    );
-                    ui.painter().rect_stroke(tr, 0.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(49, 106, 197)), egui::StrokeKind::Middle);
-                    for hx in [tr.min.x, tr.center().x, tr.max.x] {
-                        for hy in [tr.min.y, tr.center().y, tr.max.y] {
-                            if (hx - tr.center().x).abs() < 0.01 && (hy - tr.center().y).abs() < 0.01 {
-                                continue;
-                            }
-                            let h = egui::Rect::from_center_size(egui::pos2(hx, hy), egui::vec2(8.0, 8.0));
-                            ui.painter().rect_filled(h, 1.0, Color32::WHITE);
-                            ui.painter().rect_stroke(h, 1.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(49, 106, 197)), egui::StrokeKind::Middle);
-                        }
-                    }
-                    // Arrastar cantos / bordas / mover (Shift = manter proporção)
-                    if response.drag_started() {
-                        if let Some(p) = response.interact_pointer_pos() {
-                            let (x, y) = self.canvas_pos(rect, p);
-                            let tol = (10.0 / self.zoom) as i32;
-                            let near = |v: i32, t: i32| (v - t).abs() <= tol;
-                            if x < tx0 - tol || x > tx1 + tol || y < ty0 - tol || y > ty1 + tol {
-                                self.transform_handle = None;
-                            } else {
-                                let handle = if near(x, tx0) && near(y, ty0) {
-                                    TransformHandle::NW
-                                } else if near(x, tx1) && near(y, ty0) {
-                                    TransformHandle::NE
-                                } else if near(x, tx0) && near(y, ty1) {
-                                    TransformHandle::SW
-                                } else if near(x, tx1) && near(y, ty1) {
-                                    TransformHandle::SE
-                                } else if near(y, ty0) && x > tx0 && x < tx1 {
-                                    TransformHandle::N
-                                } else if near(y, ty1) && x > tx0 && x < tx1 {
-                                    TransformHandle::S
-                                } else if near(x, tx0) && y > ty0 && y < ty1 {
-                                    TransformHandle::W
-                                } else if near(x, tx1) && y > ty0 && y < ty1 {
-                                    TransformHandle::E
-                                } else {
-                                    TransformHandle::Move
-                                };
-                                self.transform_handle = Some(handle);
-                                self.transform_drag_rect = self.transform_rect;
-                                self.transform_drag_pos = (x, y);
-                            }
-                        }
-                    }
-                    if response.dragged() {
-                        if let (Some(handle), Some(p)) = (self.transform_handle, response.interact_pointer_pos()) {
-                            let (x, y) = self.canvas_pos(rect, p);
-                            let shift = ctx.input(|i| i.modifiers.shift);
-                            let (sx, sy) = self.transform_drag_pos;
-                            let (mut rx0, mut ry0, mut rx1, mut ry1) = self.transform_drag_rect;
-                            let (ow, oh) = (
-                                self.transform_crop_rect.2 - self.transform_crop_rect.0,
-                                self.transform_crop_rect.3 - self.transform_crop_rect.1,
-                            );
-                            let aspect = if oh > 0 { ow as f32 / oh as f32 } else { 1.0 };
-                            match handle {
-                                TransformHandle::Move => {
-                                    let (dx, dy) = (x - sx, y - sy);
-                                    rx0 += dx;
-                                    ry0 += dy;
-                                    rx1 += dx;
-                                    ry1 += dy;
-                                }
-                                TransformHandle::SE => {
-                                    rx1 = x;
-                                    ry1 = y;
-                                    if shift {
-                                        ry1 = ry0 + ((rx1 - rx0) as f32 / aspect) as i32;
-                                    }
-                                }
-                                TransformHandle::NW => {
-                                    rx0 = x;
-                                    ry0 = y;
-                                    if shift {
-                                        ry0 = ry1 - ((rx1 - rx0) as f32 / aspect) as i32;
-                                    }
-                                }
-                                TransformHandle::NE => {
-                                    rx1 = x;
-                                    ry0 = y;
-                                    if shift {
-                                        ry0 = ry1 - ((rx1 - rx0) as f32 / aspect) as i32;
-                                    }
-                                }
-                                TransformHandle::SW => {
-                                    rx0 = x;
-                                    ry1 = y;
-                                    if shift {
-                                        ry1 = ry0 + ((rx1 - rx0) as f32 / aspect) as i32;
-                                    }
-                                }
-                                TransformHandle::E => {
-                                    rx1 = x;
-                                    if shift {
-                                        let nh = ((rx1 - rx0) as f32 / aspect) as i32;
-                                        let cy = (ry0 + ry1) / 2;
-                                        ry0 = cy - nh / 2;
-                                        ry1 = cy + nh / 2;
-                                    }
-                                }
-                                TransformHandle::W => {
-                                    rx0 = x;
-                                    if shift {
-                                        let nh = ((rx1 - rx0) as f32 / aspect) as i32;
-                                        let cy = (ry0 + ry1) / 2;
-                                        ry0 = cy - nh / 2;
-                                        ry1 = cy + nh / 2;
-                                    }
-                                }
-                                TransformHandle::N => {
-                                    ry0 = y;
-                                    if shift {
-                                        let nw = ((ry1 - ry0) as f32 * aspect) as i32;
-                                        let cx = (rx0 + rx1) / 2;
-                                        rx0 = cx - nw / 2;
-                                        rx1 = cx + nw / 2;
-                                    }
-                                }
-                                TransformHandle::S => {
-                                    ry1 = y;
-                                    if shift {
-                                        let nw = ((ry1 - ry0) as f32 * aspect) as i32;
-                                        let cx = (rx0 + rx1) / 2;
-                                        rx0 = cx - nw / 2;
-                                        rx1 = cx + nw / 2;
-                                    }
-                                }
-                            }
-                            // Sem limite da tela: o retângulo pode sair da
-                            // moldura (parte da imagem fora da tela) — era
-                            // esse clamp que impedia redimensionar/mover
-                            // com parte fora. Só o tamanho mínimo de 4px;
-                            // o conteúdo fora é guardado pela camada, que
-                            // cresce em apply_transform_rect.
-                            if rx1 - rx0 < 4 {
-                                if matches!(handle, TransformHandle::W | TransformHandle::NW | TransformHandle::SW) {
-                                    rx0 = rx1 - 4;
-                                } else if !matches!(handle, TransformHandle::Move) {
-                                    rx1 = rx0 + 4;
-                                }
-                            }
-                            if ry1 - ry0 < 4 {
-                                if matches!(handle, TransformHandle::N | TransformHandle::NW | TransformHandle::NE) {
-                                    ry0 = ry1 - 4;
-                                } else if !matches!(handle, TransformHandle::Move) {
-                                    ry1 = ry0 + 4;
-                                }
-                            }
-                            if rx1 - rx0 >= 4 && ry1 - ry0 >= 4 {
-                                self.apply_transform_rect((rx0, ry0, rx1, ry1));
-                            }
-                        }
-                    }
-                    if response.drag_stopped() {
-                        self.transform_handle = None;
-                    }
-                }
-
-                // --- Início do arrastar ---
-                if !self.transform_active && response.drag_started() {
-                    if let Some(p) = response.interact_pointer_pos() {
-                        let (x, y) = self.canvas_pos(rect, p);
-                        self.dragging = true;
-                        self.drag_start = Some((x, y));
-                        self.last_pos = Some((x, y));
-                        match self.tool {
-                            Tool::Select => {
-                                if let Some((sx0, sy0, sx1, sy1)) = self.selection {
-                                    if x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1 && self.selection_img.is_some() {
-                                        self.selection_moving = true;
-                                        self.selection_origin = Some((sx0, sy0));
-                                        self.drag_snapshot = Some(self.layers.clone());
-                                    } else {
-                                        self.commit_selection_move();
-                                        self.drag_snapshot = Some(self.layers.clone());
-                                    }
-                                } else {
-                                    self.drag_snapshot = Some(self.layers.clone());
-                                }
-                            }
-                            Tool::Fill | Tool::Picker => {}
-                            Tool::Move => {
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                                self.move_last = Some((x, y));
-                            }
-                            Tool::Lasso => {
-                                self.lasso_path = vec![(x, y)];
-                                self.drag_snapshot = Some(self.layers.clone());
-                            }
-                            Tool::Crop => {
-                                self.drag_snapshot = Some(self.layers.clone());
-                                self.selection = None;
-                                self.selection_img = None;
-                                self.selection_masked = false;
-                            }
-                            Tool::CloneStamp => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.clone_src = Some((x, y));
-                                    self.status = "Origem do carimbo definida.".to_string();
-                                } else {
-                                    self.push_undo();
-                                    self.drag_snapshot = Some(self.layers.clone());
-                                }
-                            }
-                            Tool::Gradient => {
-                                self.gradient_start = Some((x, y));
-                                self.last_pos = Some((x, y));
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                            }
-                            Tool::Blur | Tool::Sharpen | Tool::Smudge | Tool::Dodge | Tool::Burn => {
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                                match self.tool {
-                                    Tool::Blur => self.blur_at(x, y),
-                                    Tool::Sharpen => self.sharpen_at(x, y),
-                                    Tool::Smudge => self.smudge_at(x, y),
-                                    Tool::Dodge => self.dodge_at(x, y),
-                                    Tool::Burn => self.burn_at(x, y),
-                                    _ => {}
-                                }
-                            }
-                            Tool::GrungeBrush => {
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                                self.grunge_stamp(x, y);
-                            }
-                            Tool::EllipseSelect => {
-                                self.commit_selection_move();
-                                self.drag_snapshot = Some(self.layers.clone());
-                            }
-                            Tool::PathSelect => {
-                                // Seleciona o objeto sob o cursor e já começa a movê-lo
-                                let (w, h) = (self.canvas.width() as i32, self.canvas.height() as i32);
-                                let mask = Self::dilate_mask(&self.wand_mask(x, y, 48), w, h);
-                                self.finish_masked_selection(mask, w, h);
-                                if let Some((sx0, sy0, _, _)) = self.selection {
-                                    if self.selection_img.is_some() {
-                                        self.selection_moving = true;
-                                        self.selection_origin = Some((sx0, sy0));
-                                        self.drag_snapshot = Some(self.layers.clone());
-                                    }
-                                }
-                            }
-                            Tool::HealingBrush | Tool::CloneGlitch => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.clone_src = Some((x, y));
-                                    self.status = "Origem definida.".to_string();
-                                } else {
-                                    self.push_undo();
-                                    self.drag_snapshot = Some(self.layers.clone());
-                                }
-                            }
-                            Tool::HistoryBrush | Tool::Sponge | Tool::RgbSplitBrush | Tool::PixelSortBrush | Tool::DisplaceBrush | Tool::NoiseBrush | Tool::DitherBrush | Tool::WarpBrush => {
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                                match self.tool {
-                                    Tool::HistoryBrush => self.history_brush_at(x, y),
-                                    Tool::Sponge => self.sponge_at(x, y, !ctx.input(|i| i.modifiers.alt)),
-                                    Tool::RgbSplitBrush => self.rgb_split_brush_at(x, y),
-                                    Tool::PixelSortBrush => self.pixel_sort_brush_at(x, y),
-                                    Tool::DisplaceBrush => self.displace_brush_at(x, y),
-                                    Tool::NoiseBrush => self.noise_brush_at(x, y),
-                                    Tool::DitherBrush => self.dither_brush_at(x, y),
-                                    _ => {}
-                                }
-                            }
-                            Tool::Shapes => {
-                                self.drag_snapshot = Some(self.layers.clone());
-                            }
-                            Tool::QuickSelect | Tool::ObjectSelect | Tool::PolyLasso | Tool::VerticalText => {}
-                            Tool::MagicWand | Tool::Pen | Tool::Text | Tool::Hand | Tool::ZoomTool => {}
-                            _ => {
-                                self.push_undo();
-                                self.drag_snapshot = Some(self.layers.clone());
-                                match self.tool {
-                                    Tool::Pencil => self.stamp(x, y, 1, rgba(self.fg)),
-                                    Tool::Brush => self.stamp(x, y, self.brush_size, rgba(self.fg)),
-                                    Tool::Eraser => self.stamp(x, y, self.brush_size * 2, rgba(self.bg)),
-                                    Tool::Glitch => self.glitch_stamp(x, y, rgba(self.fg)),
-                                    _ => {}
-                                }
-                                self.texture_dirty = true;
-                            }
-                        }
-                    }
-                }
-
-                // --- Arrastar ---
-                if !self.transform_active && response.dragged() {
-                    if let Some(p) = response.interact_pointer_pos() {
-                        let (x, y) = self.canvas_pos(rect, p);
-                        match self.tool {
-                            Tool::Pencil => {
-                                if let Some((lx, ly)) = self.last_pos {
-                                    self.draw_line(lx, ly, x, y, 1, rgba(self.fg));
-                                }
-                                self.last_pos = Some((x, y));
-                                self.texture_dirty = true;
-                            }
-                            Tool::Brush => {
-                                if let Some((lx, ly)) = self.last_pos {
-                                    self.draw_line(lx, ly, x, y, self.brush_size, rgba(self.fg));
-                                }
-                                self.last_pos = Some((x, y));
-                                self.texture_dirty = true;
-                            }
-                            Tool::Eraser => {
-                                if let Some((lx, ly)) = self.last_pos {
-                                    self.draw_line(lx, ly, x, y, self.brush_size * 2, rgba(self.bg));
-                                }
-                                self.last_pos = Some((x, y));
-                                self.texture_dirty = true;
-                            }
-                            Tool::RgbSplitBrush => {
-                                self.rgb_split_brush_at(x, y);
-                            }
-                            Tool::PixelSortBrush => {
-                                self.pixel_sort_brush_at(x, y);
-                            }
-                            Tool::DisplaceBrush => {
-                                self.displace_brush_at(x, y);
-                            }
-                            Tool::NoiseBrush => {
-                                self.noise_brush_at(x, y);
-                            }
-                            Tool::DitherBrush => {
-                                self.dither_brush_at(x, y);
-                            }
-                            Tool::HistoryBrush => {
-                                self.history_brush_at(x, y);
-                            }
-                            Tool::Sponge => {
-                                self.sponge_at(x, y, !ctx.input(|i| i.modifiers.alt));
-                            }
-                            Tool::WarpBrush => {
-                                if let Some((lx, ly)) = self.last_pos {
-                                    let (dx, dy) = (x - lx, y - ly);
-                                    self.warp_brush_at(x, y, dx, dy);
-                                }
-                                self.last_pos = Some((x, y));
-                            }
-                            Tool::HealingBrush => {
-                                if let (Some((sx0, sy0)), Some((dx0, dy0))) = (self.clone_src, self.drag_start) {
-                                    let (ox, oy) = (x - dx0, y - dy0);
-                                    self.healing_stamp_at(x, y, sx0 + ox, sy0 + oy);
-                                }
-                            }
-                            Tool::CloneGlitch => {
-                                if let (Some((sx0, sy0)), Some((dx0, dy0))) = (self.clone_src, self.drag_start) {
-                                    let (ox, oy) = (x - dx0, y - dy0);
-                                    self.clone_glitch_stamp_at(x, y, sx0 + ox, sy0 + oy);
-                                }
-                            }
-                            Tool::QuickSelect => {
-                                // Só re-seleciona quando o ponto está fora da seleção atual
-                                let inside = self
-                                    .selection
-                                    .map(|(x0, y0, x1, y1)| x >= x0 && x <= x1 && y >= y0 && y <= y1)
-                                    .unwrap_or(false);
-                                if !inside {
-                                    let (w, h) = (self.canvas.width() as i32, self.canvas.height() as i32);
-                                    let mask = self.wand_mask(x, y, 32);
-                                    self.finish_masked_selection(mask, w, h);
-                                }
-                            }
-                            Tool::EllipseSelect => {
-                                if let Some((sx, sy)) = self.drag_start {
-                                    self.selection = Some((sx.min(x), sy.min(y), sx.max(x), sy.max(y)));
-                                }
-                            }
-                            Tool::Glitch => {
-                                if let Some((lx, ly)) = self.last_pos {
-                                    self.glitch_line(lx, ly, x, y);
-                                }
-                                self.last_pos = Some((x, y));
-                                self.texture_dirty = true;
-                            }
-                            Tool::Line | Tool::Shapes => {
-                                if let (Some(snap), Some((sx, sy))) = (&self.drag_snapshot, self.drag_start) {
-                                    self.layers = snap.clone();
-                                    match self.tool {
-                                        Tool::Line => self.draw_line(sx, sy, x, y, self.brush_size.max(1), rgba(self.fg)),
-                                        Tool::Shapes => self.draw_shape(sx, sy, x, y, self.shape_kind, rgba(self.fg), self.filled),
-                                        _ => {}
-                                    }
-                                    self.texture_dirty = true;
-                                }
-                            }
-                            Tool::Move => {
-                                if let Some((lx, ly)) = self.move_last {
-                                    self.shift_active_layer(x - lx, y - ly);
-                                    self.move_last = Some((x, y));
-                                }
-                            }
-                            Tool::Lasso => {
-                                if self.lasso_path.last() != Some(&(x, y)) {
-                                    self.lasso_path.push((x, y));
-                                }
-                            }
-                            Tool::Crop => {
-                                if let Some((sx, sy)) = self.drag_start {
-                                    self.selection = Some((sx.min(x), sy.min(y), sx.max(x), sy.max(y)));
-                                }
-                            }
-                            Tool::CloneStamp => {
-                                if let (Some((sx0, sy0)), Some((dx0, dy0))) = (self.clone_src, self.drag_start) {
-                                    let (ox, oy) = (x - dx0, y - dy0);
-                                    let r = self.brush_size.max(2);
-                                    let src_img = self.active_clone();
-                                    let mut img = src_img.clone();
-                                    let (offx, offy) = self.active_offset();
-                                    for ddy in -r..=r {
-                                        for ddx in -r..=r {
-                                            if ddx * ddx + ddy * ddy > r * r {
-                                                continue;
-                                            }
-                                            let (tx, ty) = (x + ddx - offx, y + ddy - offy);
-                                            let (sx, sy) = (sx0 + ox + ddx - offx, sy0 + oy + ddy - offy);
-                                            if Self::img_in_bounds(&img, tx, ty)
-                                                && Self::img_in_bounds(&src_img, sx, sy)
-                                            {
-                                                img.put_pixel(tx as u32, ty as u32, *src_img.get_pixel(sx as u32, sy as u32));
-                                            }
-                                        }
-                                    }
-                                    self.set_active(img);
-                                    self.texture_dirty = true;
-                                }
-                            }
-                            Tool::Gradient => {
-                                self.last_pos = Some((x, y));
-                            }
-                            Tool::Blur => {
-                                self.blur_at(x, y);
-                            }
-                            Tool::Sharpen => {
-                                self.sharpen_at(x, y);
-                            }
-                            Tool::Smudge => {
-                                self.smudge_at(x, y);
-                            }
-                            Tool::Dodge => {
-                                self.dodge_at(x, y);
-                            }
-                            Tool::Burn => {
-                                self.burn_at(x, y);
-                            }
-                            Tool::GrungeBrush => {
-                                self.grunge_stamp(x, y);
-                            }
-                            Tool::Select | Tool::PathSelect => {
-                                if self.selection_moving {
-                                    if let (Some(snap), Some((ox, oy)), Some((sx, sy))) =
-                                        (&self.drag_snapshot, self.selection_origin, self.drag_start)
-                                    {
-                                        let dx = x - sx;
-                                        let dy = y - sy;
-                                        if let (Some(img), Some((_, _, ex, ey))) = (&self.selection_img, self.selection) {
-                                            let (sw, sh) = (ex - ox + 1, ey - oy + 1);
-                                            let _ = (sw, sh);
-                                            let sel_w = img.width() as i32;
-                                            let sel_h = img.height() as i32;
-                                            let sel_pixels: Vec<(i32, i32, Rgba<u8>)> = img
-                                                .enumerate_pixels()
-                                                .map(|(px, py, pix)| (px as i32, py as i32, *pix))
-                                                .collect();
-                                            self.layers = snap.clone();
-                                            let nx = ox + dx;
-                                            let ny = oy + dy;
-                                            for (px, py, pix) in sel_pixels {
-                                                let tx = nx + px;
-                                                let ty = ny + py;
-                                                if self.in_bounds(tx, ty) && (!self.selection_masked || pix[3] > 0) {
-                                                    self.set_px(tx, ty, pix);
-                                                }
-                                            }
-                                            self.selection = Some((nx, ny, nx + sel_w - 1, ny + sel_h - 1));
-                                            self.texture_dirty = true;
-                                        }
-                                    }
-                                } else if self.tool == Tool::Select {
-                                    if let Some((sx, sy)) = self.drag_start {
-                                        self.selection = Some((sx.min(x), sy.min(y), sx.max(x), sy.max(y)));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                // --- Fim do arrastar ---
-                if !self.transform_active && response.drag_stopped() {
-                    self.dragging = false;
-                    match self.tool {
-                        Tool::Lasso => {
-                            self.finish_lasso();
-                            self.drag_snapshot = None;
-                        }
-                        Tool::Crop => {
-                            if let Some((x0, y0, x1, y1)) = self.selection {
-                                if x1 - x0 > 4 && y1 - y0 > 4 {
-                                    self.crop_canvas(x0, y0, x1, y1);
-                                } else {
-                                    self.selection = None;
-                                }
-                            }
-                            self.drag_snapshot = None;
-                        }
-                        Tool::Gradient => {
-                            if let (Some((sx, sy)), Some((ex, ey))) = (self.gradient_start, self.last_pos) {
-                                if (ex - sx).abs() > 2 || (ey - sy).abs() > 2 {
-                                    self.gradient_fill(sx, sy, ex, ey);
-                                }
-                            }
-                            self.gradient_start = None;
-                            self.drag_snapshot = None;
-                        }
-                        Tool::Move => {
-                            self.move_last = None;
-                            self.drag_snapshot = None;
-                        }
-                        Tool::Smudge => {
-                            self.smudge_color = None;
-                            self.drag_snapshot = None;
-                        }
-                        Tool::EllipseSelect => {
-                            if let Some((x0, y0, x1, y1)) = self.selection {
-                                if x1 - x0 > 4 && y1 - y0 > 4 {
-                                    self.ellipse_selection(x0, y0, x1, y1);
-                                } else {
-                                    self.selection = None;
-                                }
-                            }
-                            self.drag_snapshot = None;
-                        }
-                        Tool::Select | Tool::PathSelect => {
-                            if self.selection_moving {
-                                self.selection_moving = false;
-                                self.drag_snapshot = None;
-                                self.status = "Seleção movida. Clique fora dela para fixar.".to_string();
-                            } else if self.tool == Tool::Select {
-                                if let Some((x0, y0, x1, y1)) = self.selection {
-                                let (w, h) = ((x1 - x0 + 1).max(1), (y1 - y0 + 1).max(1));
-                                if w > 2 && h > 2 {
-                                    self.push_undo();
-                                    let mut img = RgbaImage::new(w as u32, h as u32);
-                                    for yy in 0..h {
-                                        for xx in 0..w {
-                                            if self.in_bounds(x0 + xx, y0 + yy) {
-                                                img.put_pixel(xx as u32, yy as u32, self.active_pixel(x0 + xx, y0 + yy));
-                                            }
-                                        }
-                                    }
-                                    // Recorta: apaga a área na camada ativa
-                                    for yy in y0..=y1 {
-                                        for xx in x0..=x1 {
-                                            self.erase_px(xx, yy);
-                                        }
-                                    }
-                                    // Cola de volta na mesma posição (flutuante)
-                                    for (px, py, pix) in img.enumerate_pixels() {
-                                        let tx = x0 + px as i32;
-                                        let ty = y0 + py as i32;
-                                        if self.in_bounds(tx, ty) {
-                                            self.set_px(tx, ty, *pix);
-                                        }
-                                    }
-                                    self.selection_img = Some(img);
-                                    self.texture_dirty = true;
-                                    self.status = "Seleção pronta — arraste para mover.".to_string();
-                                } else {
-                                    self.selection = None;
-                                }
-                                }
-                            }
-                            self.drag_snapshot = None;
-                        }
-                        _ => {
-                            self.drag_snapshot = None;
-                        }
-                    }
-                    self.drag_start = None;
-                    self.last_pos = None;
-                }
-
-                // --- Clique simples: balde, conta-gotas, ponto ---
-                if !self.transform_active && response.clicked() {
-                    if let Some(p) = response.interact_pointer_pos() {
-                        let (x, y) = self.canvas_pos(rect, p);
-                        match self.tool {
-                            Tool::Fill => {
-                                if self.in_bounds(x, y) {
-                                    self.push_undo();
-                                    self.flood_fill(x, y, rgba(self.fg));
-                                    self.status = "Área preenchida.".to_string();
-                                }
-                            }
-                            Tool::Picker => {
-                                if self.in_bounds(x, y) {
-                                    let px = *self.canvas.get_pixel(x as u32, y as u32);
-                                    self.fg = Color32::from_rgb(px[0], px[1], px[2]);
-                                    self.status = "Cor capturada como cor 1.".to_string();
-                                }
-                            }
-                            Tool::Select => {
-                                // Clique fora da seleção fixa ela
-                                if let Some((sx0, sy0, sx1, sy1)) = self.selection {
-                                    if !(x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1) {
-                                        self.selection = None;
-                                        self.selection_img = None;
-                                        self.selection_masked = false;
-                                        self.texture_dirty = true;
-                                    }
-                                }
-                            }
-                            Tool::Pencil => {
-                                self.push_undo();
-                                self.stamp(x, y, 1, rgba(self.fg));
-                                self.texture_dirty = true;
-                            }
-                            Tool::Brush => {
-                                self.push_undo();
-                                self.stamp(x, y, self.brush_size, rgba(self.fg));
-                                self.texture_dirty = true;
-                            }
-                            Tool::Eraser => {
-                                self.push_undo();
-                                self.stamp(x, y, self.brush_size * 2, rgba(self.bg));
-                                self.texture_dirty = true;
-                            }
-                            Tool::RgbSplitBrush => {
-                                self.push_undo();
-                                self.rgb_split_brush_at(x, y);
-                            }
-                            Tool::PixelSortBrush => {
-                                self.push_undo();
-                                self.pixel_sort_brush_at(x, y);
-                            }
-                            Tool::DisplaceBrush => {
-                                self.push_undo();
-                                self.displace_brush_at(x, y);
-                            }
-                            Tool::NoiseBrush => {
-                                self.push_undo();
-                                self.noise_brush_at(x, y);
-                            }
-                            Tool::DitherBrush => {
-                                self.push_undo();
-                                self.dither_brush_at(x, y);
-                            }
-                            Tool::HistoryBrush => {
-                                self.push_undo();
-                                self.history_brush_at(x, y);
-                            }
-                            Tool::Sponge => {
-                                self.push_undo();
-                                self.sponge_at(x, y, !ctx.input(|i| i.modifiers.alt));
-                            }
-                            Tool::QuickSelect => {
-                                self.magic_wand_select(x, y);
-                            }
-                            Tool::ObjectSelect | Tool::PathSelect => {
-                                if self.in_bounds(x, y) {
-                                    let (w, h) = (self.canvas.width() as i32, self.canvas.height() as i32);
-                                    let mask = Self::dilate_mask(&self.wand_mask(x, y, 48), w, h);
-                                    self.finish_masked_selection(mask, w, h);
-                                }
-                            }
-                            Tool::PolyLasso => {
-                                if self.poly_points.is_empty() {
-                                    self.push_undo();
-                                }
-                                self.poly_points.push((x, y));
-                                self.status = "Laço Poligonal: clique para o próximo ponto (Esc/Enter fecha).".to_string();
-                            }
-                            Tool::HealingBrush => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.clone_src = Some((x, y));
-                                    self.status = "Origem da cura definida.".to_string();
-                                } else if let Some((sx0, sy0)) = self.clone_src {
-                                    self.push_undo();
-                                    self.healing_stamp_at(x, y, sx0, sy0);
-                                } else {
-                                    self.status = "Pincel de Recuperação: segure Alt e clique para definir a origem.".to_string();
-                                }
-                            }
-                            Tool::CloneGlitch => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.clone_src = Some((x, y));
-                                    self.status = "Origem do clone definida.".to_string();
-                                } else if let Some((sx0, sy0)) = self.clone_src {
-                                    self.push_undo();
-                                    self.clone_glitch_stamp_at(x, y, sx0, sy0);
-                                } else {
-                                    self.status = "Clone Glitch: segure Alt e clique para definir a origem.".to_string();
-                                }
-                            }
-                            Tool::Glitch => {
-                                self.push_undo();
-                                self.glitch_stamp(x, y, rgba(self.fg));
-                                self.texture_dirty = true;
-                            }
-                            Tool::MagicWand => {
-                                self.magic_wand_select(x, y);
-                            }
-                            Tool::CloneStamp => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.clone_src = Some((x, y));
-                                    self.status = "Origem do carimbo definida.".to_string();
-                                } else if let Some((sx0, sy0)) = self.clone_src {
-                                    self.push_undo();
-                                    let r = self.brush_size.max(2);
-                                    let src_img = self.active_clone();
-                                    let mut img = src_img.clone();
-                                    let (offx, offy) = self.active_offset();
-                                    for ddy in -r..=r {
-                                        for ddx in -r..=r {
-                                            if ddx * ddx + ddy * ddy > r * r {
-                                                continue;
-                                            }
-                                            let (tx, ty) = (x + ddx - offx, y + ddy - offy);
-                                            let (sx, sy) = (sx0 + ddx - offx, sy0 + ddy - offy);
-                                            if Self::img_in_bounds(&img, tx, ty)
-                                                && Self::img_in_bounds(&src_img, sx, sy)
-                                            {
-                                                img.put_pixel(tx as u32, ty as u32, *src_img.get_pixel(sx as u32, sy as u32));
-                                            }
-                                        }
-                                    }
-                                    self.set_active(img);
-                                    self.texture_dirty = true;
-                                } else {
-                                    self.status = "Carimbo: segure Alt e clique para definir a origem.".to_string();
-                                }
-                            }
-                            Tool::ZoomTool => {
-                                let alt = ctx.input(|i| i.modifiers.alt);
-                                if alt {
-                                    self.zoom = (self.zoom / 1.25).clamp(0.25, 8.0);
-                                } else {
-                                    self.zoom = (self.zoom * 1.25).clamp(0.25, 8.0);
-                                }
-                            }
-                            Tool::Text | Tool::VerticalText => {
-                                self.text_pos = (x, y);
-                                self.load_system_fonts();
-                                match self.tool {
-                                    Tool::Text => {
-                                        if self.text_mode == TextMode::Vertical {
-                                            self.text_mode = TextMode::Normal;
-                                        }
-                                    }
-                                    Tool::VerticalText => self.text_mode = TextMode::Vertical,
-                                    _ => {}
-                                }
-                                self.show_text_dialog = true;
-                            }
-                            Tool::Pen => {
-                                if self.pen_points.is_empty() {
-                                    self.push_undo();
-                                }
-                                if let Some(&(lx, ly)) = self.pen_points.last() {
-                                    self.draw_line(lx, ly, x, y, self.brush_size.max(1), rgba(self.fg));
-                                    self.texture_dirty = true;
-                                }
-                                self.pen_points.push((x, y));
-                                self.status = "Caneta: clique para o próximo ponto (Esc para terminar).".to_string();
-                            }
-                            Tool::GrungeBrush => {
-                                self.push_undo();
-                                self.grunge_stamp(x, y);
-                            }
-                            Tool::Blur => {
-                                self.push_undo();
-                                self.blur_at(x, y);
-                            }
-                            Tool::Sharpen => {
-                                self.push_undo();
-                                self.sharpen_at(x, y);
-                            }
-                            Tool::Smudge => {
-                                self.push_undo();
-                                self.smudge_at(x, y);
-                                self.smudge_color = None;
-                            }
-                            Tool::Dodge => {
-                                self.push_undo();
-                                self.dodge_at(x, y);
-                            }
-                            Tool::Burn => {
-                                self.push_undo();
-                                self.burn_at(x, y);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !self.transform_active && response.secondary_clicked() {
-                    if let Some(p) = response.interact_pointer_pos() {
-                        let (x, y) = self.canvas_pos(rect, p);
-                        match self.tool {
-                            Tool::ZoomTool => {
-                                self.zoom = (self.zoom / 1.25).clamp(0.25, 8.0);
-                            }
-                            Tool::CloneStamp => {
-                                self.clone_src = Some((x, y));
-                                self.status = "Origem do carimbo definida.".to_string();
-                            }
-                            Tool::Fill => {
-                                if self.in_bounds(x, y) {
-                                    self.push_undo();
-                                    self.flood_fill(x, y, rgba(self.bg));
-                                }
-                            }
-                            Tool::Picker => {
-                                if self.in_bounds(x, y) {
-                                    let px = *self.canvas.get_pixel(x as u32, y as u32);
-                                    self.bg = Color32::from_rgb(px[0], px[1], px[2]);
-                                    self.status = "Cor capturada como cor 2.".to_string();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
-        });
-
-        // --- Janela do diálogo de Ajustes ---
-        if let Some(adj) = self.adjust_dialog {
-            egui::Window::new(format!("Ajuste — {}", adj.name()))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.colored_label(
-                        Color32::from_rgb(0x35, 0xDD, 0xEB),
-                        "Mexa nos sliders e veja a prévia ao vivo na tela.",
-                    );
-                    for (i, (label, min, max)) in adj.sliders().iter().enumerate() {
-                        ui.add(egui::Slider::new(&mut self.adjust_params[i], *min..=*max).text(*label));
-                    }
-                    let (need_a, need_b) = adj.needs_colors();
-                    if need_a {
-                        ui.horizontal(|ui| {
-                            ui.label("Cor A:");
-                            ui.color_edit_button_srgba(&mut self.adjust_color_a);
-                        });
-                    }
-                    if need_b {
-                        ui.horizontal(|ui| {
-                            ui.label("Cor B:");
-                            ui.color_edit_button_srgba(&mut self.adjust_color_b);
-                        });
-                    }
-                    if adj.is_live() {
-                        let live = (adj, self.adjust_params, self.adjust_color_a, self.adjust_color_b);
-                        if self.adjust_live != Some(live) {
-                            self.adjust_live = Some(live);
-                            self.texture_dirty = true;
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("✔  Aplicar").clicked() {
-                            self.apply_adjustment_dialog();
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.adjust_dialog = None;
-                            self.adjust_live = None;
-                            self.texture_dirty = true;
-                        }
-                    });
-                });
-        }
-
-        // --- Janela de texto ---
-        if self.show_text_dialog {
-            egui::Window::new("Texto — digite e aplique")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(format!("Estilo: {}", self.text_mode.name()));
-                    ui.horizontal(|ui| {
-                        ui.label("Fonte:");
-                        egui::ComboBox::from_id_salt("text_font")
-                            .selected_text(&self.text_font)
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.text_font, "Pixel (3×5)".to_string(), "Pixel (3×5)");
-                                for (name, _) in &self.fonts {
-                                    ui.selectable_value(&mut self.text_font, name.clone(), name);
-                                }
-                            });
-                    });
-                    if self.fonts.is_empty() {
-                        ui.label("Nenhuma fonte do sistema encontrada — só a pixel.");
-                    } else {
-                        ui.label(format!("{} fontes do sistema. Tamanho = nº × 8 px.", self.fonts.len()));
-                    }
-                    ui.text_edit_singleline(&mut self.text_input);
-                    ui.add(egui::Slider::new(&mut self.text_size, 1..=8).text("Tamanho"));
-                    ui.horizontal(|ui| {
-                        if ui.button("✔  Aplicar texto").clicked() {
-                            self.push_undo();
-                            let (pos, txt, size, mode) = (self.text_pos, self.text_input.clone(), self.text_size, self.text_mode);
-                            self.draw_text_mode(pos.0, pos.1, &txt, size, mode);
-                            self.show_text_dialog = false;
-                            self.texture_dirty = true;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.show_text_dialog = false;
-                        }
-                    });
-                });
-        }
-
-        // --- Janela do editor de gradiente ---
-        if self.show_gradient_editor {
-            egui::Window::new("Gradiente — editor")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Tipo:");
-                        egui::ComboBox::from_id_salt("gradient_type")
-                            .selected_text(self.gradient_type.name())
-                            .show_ui(ui, |ui| {
-                                for t in [
-                                    GradientType::Linear,
-                                    GradientType::Radial,
-                                    GradientType::Reflected,
-                                    GradientType::Angle,
-                                    GradientType::Diamond,
-                                ] {
-                                    ui.selectable_value(&mut self.gradient_type, t, t.name());
-                                }
-                            });
-                    });
-                    // Prévia do gradiente atual
-                    let stops = self.gradient_stops();
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(240.0, 24.0), egui::Sense::hover());
-                    let painter = ui.painter_at(rect);
-                    for i in 0..240 {
-                        let t = i as f32 / 239.0;
-                        let c = Self::sample_gradient(&stops, t);
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::Pos2::new(rect.min.x + i as f32, rect.min.y),
-                                egui::Pos2::new(rect.min.x + i as f32 + 1.0, rect.max.y),
-                            ),
-                            0.0,
-                            egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-                        );
-                    }
-                    ui.label("Pré-definições:");
-                    egui::Grid::new("gradient_presets").num_columns(2).spacing([4.0, 4.0]).show(ui, |ui| {
-                        if ui.button("Cor 1 → Cor 2").clicked() {
-                            self.gradient_stops = None;
-                            self.status = "Gradiente: cor 2 → cor 1.".to_string();
-                        }
-                        if ui.button("Preto → Branco").clicked() {
-                            self.gradient_stops = Some(vec![(0.0, Rgba([0, 0, 0, 255])), (1.0, Rgba([255, 255, 255, 255]))]);
-                        }
-                        if ui.button("Arco-íris").clicked() {
-                            self.gradient_stops = Some(vec![
-                                (0.0, Rgba([255, 0, 0, 255])),
-                                (0.2, Rgba([255, 165, 0, 255])),
-                                (0.4, Rgba([255, 255, 0, 255])),
-                                (0.6, Rgba([0, 200, 0, 255])),
-                                (0.8, Rgba([0, 0, 255, 255])),
-                                (1.0, Rgba([139, 53, 200, 255])),
-                            ]);
-                        }
-                        if ui.button("Fogo").clicked() {
-                            self.gradient_stops = Some(vec![
-                                (0.0, Rgba([255, 255, 0, 255])),
-                                (0.5, Rgba([255, 120, 0, 255])),
-                                (1.0, Rgba([255, 0, 0, 255])),
-                            ]);
-                        }
-                        if ui.button("Oceano").clicked() {
-                            self.gradient_stops = Some(vec![
-                                (0.0, Rgba([53, 221, 235, 255])),
-                                (0.5, Rgba([0, 80, 255, 255])),
-                                (1.0, Rgba([0, 0, 90, 255])),
-                            ]);
-                        }
-                        if ui.button("Vaporwave").clicked() {
-                            self.gradient_stops = Some(vec![
-                                (0.0, Rgba([255, 0, 229, 255])),
-                                (0.5, Rgba([139, 53, 200, 255])),
-                                (1.0, Rgba([53, 221, 235, 255])),
-                            ]);
-                        }
-                        if ui.button("Neon").clicked() {
-                            self.gradient_stops = Some(vec![
-                                (0.0, Rgba([0, 0, 0, 255])),
-                                (0.5, Rgba([196, 74, 255, 255])),
-                                (1.0, Rgba([53, 221, 235, 255])),
-                            ]);
-                        }
-                        if ui.button("Transparente → Cor 1").clicked() {
-                            let mut c0 = rgba(self.fg);
-                            c0[3] = 0;
-                            self.gradient_stops = Some(vec![(0.0, c0), (1.0, rgba(self.fg))]);
-                        }
-                    });
-                    ui.label("Arraste na tela com a ferramenta Gradiente para aplicar.");
-                    if ui.button("Fechar").clicked() {
-                        self.show_gradient_editor = false;
-                    }
-                });
-        }
-
-        // --- Janela Sobre ---
-        if self.show_about {
-            egui::Window::new("Sobre o cybergrunge")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("☠  cybergrunge — clone do MS Paint do Windows XP, modo cyber grunge");
-                    ui.label("Feito em Rust com egui / eframe.");
-                    ui.label("Desenhe, salve em PNG/JPG/BMP e divirta-se.");
-                    ui.label("Dica: botão esquerdo usa a cor 1, o direito usa a cor 2.");
-                    ui.label(format!("Versão: v{} (Ajuda > Verificar atualizações...)", APP_VERSION));
-                    if let Some(e) = &self.update_error {
-                        ui.label(format!("Não consegui verificar atualização: {}", e));
-                    }
-                    if ui.button("Fechar").clicked() {
-                        self.show_about = false;
-                    }
-                });
-        }
-
-        // --- Janela Atualização disponível (v10) ---
-        if self.show_update {
-            let remote = self.update_remote.unwrap_or(APP_VERSION);
-            egui::Window::new("Atualização disponível")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Saiu a versão v{} no GitHub (esta é a v{}).",
-                        remote, APP_VERSION
-                    ));
-                    ui.label("O .exe não consegue se substituir sozinho enquanto está rodando, então baixa a nova versão e troca o arquivo com o programa fechado.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Baixar nova versão").clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(UPDATE_RELEASES_URL));
-                            self.show_update = false;
-                        }
-                        if ui.button("Depois").clicked() {
-                            self.show_update = false;
-                        }
-                    });
-                });
-        }
-
-        // --- Aviso: main.rs local mais novo que o .exe (v10) ---
-        if self.show_source_warning {
-            egui::Window::new("main.rs alterado")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("O arquivo src/main.rs foi alterado depois que este .exe foi compilado.");
-                    ui.label("Este .exe ainda é a versão antiga. Para atualizar, recompile:");
-                    ui.label("cargo build --release");
-                    ui.label("e abra o novo cybergrunge.exe gerado em target/release.");
-                    if ui.button("Entendi").clicked() {
-                        self.show_source_warning = false;
-                    }
-                });
-        }
-
-        // --- Janela Redimensionar ---
-        if self.show_resize {
-            egui::Window::new("Redimensionar imagem")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Largura:");
-                        ui.add(egui::DragValue::new(&mut self.resize_w).range(16..=3000));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Altura:");
-                        ui.add(egui::DragValue::new(&mut self.resize_h).range(16..=3000));
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Aplicar").clicked() {
-                            let (w, h) = (self.resize_w as u32, self.resize_h as u32);
-                            self.resize_canvas_to(w, h);
-                            self.show_resize = false;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.show_resize = false;
-                        }
-                    });
-                });
-        }
-
-        // --- Janela Versões do arquivo (v9) ---
-        if self.show_versions {
-            let mut close = false;
-            let mut restore_idx: Option<usize> = None;
-            let mut delete_idx: Option<usize> = None;
-            let mut snapshot_now = false;
-            let mut open_folder = false;
-            egui::Window::new("Versões do arquivo")
-                .collapsible(false)
-                .resizable(true)
-                .default_size([520.0, 380.0])
-                .show(ctx, |ui| {
-                    let title = match &self.file_path {
-                        Some(p) => p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "arquivo".to_string()),
-                        None => "Sem título — salve o arquivo primeiro".to_string(),
-                    };
-                    ui.label(format!("Arquivo: {}", title));
-                    if let Some(p) = &self.file_path {
-                        ui.label(format!("Pasta: {}", Self::versions_dir_for(p).display()));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("📸  Criar versão agora").clicked() {
-                            snapshot_now = true;
-                        }
-                        if ui.button("📂  Abrir pasta de versões").clicked() {
-                            open_folder = true;
-                        }
-                        if ui.button("Fechar").clicked() {
-                            close = true;
-                        }
-                    });
-                    ui.separator();
-                    if self.file_path.is_none() {
-                        ui.label("Salve o arquivo (Ctrl+S) para começar o histórico de versões.");
-                    } else if self.versions.is_empty() {
-                        ui.label("Nenhuma versão ainda. A primeira é criada no próximo Salvar (Ctrl+S).");
-                    } else {
-                        ui.label(format!(
-                            "{} versão(ões) — cada Salvar cria uma nova, sem duplicar quando nada mudou.",
-                            self.versions.len()
-                        ));
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (i, v) in self.versions.iter().enumerate().rev() {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!(
-                                        "v{:03}  •  {}  •  {}x{}  •  {}",
-                                        v.number,
-                                        v.timestamp,
-                                        v.width,
-                                        v.height,
-                                        format_bytes(v.size_bytes)
-                                    ));
-                                    if ui.button("Restaurar").clicked() {
-                                        restore_idx = Some(i);
-                                    }
-                                    if ui.button("Excluir").clicked() {
-                                        delete_idx = Some(i);
-                                    }
-                                });
-                                ui.label(format!(
-                                    "    {} — {}",
-                                    if v.project_path.is_some() { "com camadas" } else { "só imagem" },
-                                    v.file_name
-                                ));
-                            }
-                        });
-                    }
-                    ui.separator();
-                    ui.label("Restaurar traz a versão de volta com as camadas — o arquivo atual não é sobrescrito; o próximo Ctrl+S cria uma versão nova a partir dela.");
-                });
-            if snapshot_now {
-                self.snapshot_version_now();
-            }
-            if open_folder {
-                if let Some(p) = self.file_path.clone() {
-                    Self::open_versions_folder(&Self::versions_dir_for(&p));
-                }
-            }
-            if let Some(i) = restore_idx {
-                self.restore_version(i);
-            }
-            if let Some(i) = delete_idx {
-                self.delete_version(i);
-            }
-            if close {
-                self.show_versions = false;
-            }
-        }
-
-        // --- Editor de cor ---
-        if self.show_color_editor {
-            egui::Window::new("Editar cor")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("Cor 1 (primeiro plano):");
-                    ui.color_edit_button_srgba(&mut self.fg);
-                    ui.label("Cor 2 (segundo plano):");
-                    ui.color_edit_button_srgba(&mut self.bg);
-                    if ui.button("Fechar").clicked() {
-                        self.show_color_editor = false;
-                    }
-                });
-        }
-
-        // --- Janela Novo arquivo: define o tamanho em px ANTES de criar ---
-        if self.show_new_file {
-            egui::Window::new("Novo arquivo")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("Defina o tamanho da tela em pixels:");
-                    ui.horizontal(|ui| {
-                        ui.label("Largura:");
-                        ui.add(egui::DragValue::new(&mut self.new_w).range(16..=3000).suffix(" px"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Altura:");
-                        ui.add(egui::DragValue::new(&mut self.new_h).range(16..=3000).suffix(" px"));
-                    });
-                    ui.label(format!("= {} × {} px  ({} megapixels)", self.new_w, self.new_h, (self.new_w as f32 * self.new_h as f32 / 1_000_000.0)));
-                    ui.separator();
-                    ui.label("Tamanhos prontos:");
-                    ui.horizontal(|ui| {
-                        for (label, w, h) in [
-                            ("640×480", 640, 480),
-                            ("800×600", 800, 600),
-                            ("1024×768", 1024, 768),
-                        ] {
-                            if ui.button(label).clicked() {
-                                self.new_w = w;
-                                self.new_h = h;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for (label, w, h) in [
-                            ("1280×720", 1280, 720),
-                            ("1920×1080", 1920, 1080),
-                            ("512×512", 512, 512),
-                            ("256×256", 256, 256),
-                        ] {
-                            if ui.button(label).clicked() {
-                                self.new_w = w;
-                                self.new_h = h;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.label("Cor de fundo:");
-                    ui.horizontal(|ui| {
-                        ui.color_edit_button_srgba(&mut self.new_bg);
-                        if ui.button("Branco").clicked() {
-                            self.new_bg = Color32::WHITE;
-                        }
-                        if ui.button("Preto").clicked() {
-                            self.new_bg = Color32::BLACK;
-                        }
-                        if ui.button("Bege XP").clicked() {
-                            self.new_bg = Color32::from_rgb(236, 233, 216);
-                        }
-                    });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("✅  Criar").clicked() {
-                            let (w, h) = (self.new_w as u32, self.new_h as u32);
-                            self.new_canvas(w, h);
-                            self.show_new_file = false;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.show_new_file = false;
-                        }
-                    });
-                });
-        }
-
-        // --- Janela Glitch Lab (com rolagem: cabe em qualquer tela) ---
-        if self.show_glitch {
-            egui::Window::new("⚡ Glitch Lab — experimental (de propósito!)")
-                .collapsible(false)
-                .resizable(true)
-                .default_size([360.0, 560.0])
-                .max_width(420.0)
-                .show(ctx, |ui| {
-                    ui.colored_label(
-                        Color32::from_rgb(0xC4, 0x4A, 0xFF),
-                        "Tudo aqui é aplicado na camada ativa. Desfaça com Ctrl+Z.",
-                    );
-                    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                        ui.label("Intensidade dos efeitos:");
-                        ui.add(egui::Slider::new(&mut self.glitch_rgb, 0..=40).text("RGB shift (px)"));
-                        ui.add(egui::Slider::new(&mut self.glitch_slices, 0..=60).text("Fatias (%)"));
-                        ui.add(egui::Slider::new(&mut self.glitch_noise, 0..=100).text("Ruído"));
-                        ui.add(egui::Slider::new(&mut self.glitch_blocks, 0..=30).text("Blocos"));
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("⚡ Efeitos clássicos").color(Color32::from_rgb(0xC4, 0x4A, 0xFF)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("RGB Shift").clicked() {
-                                    self.push_undo();
-                                    let dx = self.glitch_rgb;
-                                    self.rgb_shift(dx);
-                                }
-                                if ui.button("Fatias").clicked() {
-                                    self.push_undo();
-                                    let a = self.glitch_slices;
-                                    self.slice_glitch(a);
-                                }
-                                if ui.button("Ruído").clicked() {
-                                    self.push_undo();
-                                    let a = self.glitch_noise;
-                                    self.add_noise(a);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Scanlines").clicked() {
-                                    self.push_undo();
-                                    self.scanlines_effect();
-                                }
-                                if ui.button("Onda").clicked() {
-                                    self.push_undo();
-                                    self.wave_effect(8);
-                                }
-                                if ui.button("Blocos").clicked() {
-                                    self.push_undo();
-                                    let n = self.glitch_blocks;
-                                    self.block_glitch(n);
-                                }
-                                if ui.button("Pixel Sort").clicked() {
-                                    self.push_undo();
-                                    self.pixel_sort();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("🎲 Glitch aleatório").clicked() {
-                                    self.push_undo();
-                                    self.random_glitch();
-                                }
-                                if ui.button("📼 VHS").clicked() {
-                                    self.push_undo();
-                                    self.vhs_effect();
-                                }
-                                if ui.button("Inverter").clicked() {
-                                    self.push_undo();
-                                    self.invert_active();
-                                }
-                                if ui.button("Corromper").clicked() {
-                                    self.push_undo();
-                                    self.corrupt_random();
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🌀 Distorções famosas").color(Color32::from_rgb(0x35, 0xDD, 0xEB)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Pixelar").clicked() {
-                                    self.push_undo();
-                                    self.pixelate(8);
-                                }
-                                if ui.button("Redemoinho").clicked() {
-                                    self.push_undo();
-                                    self.swirl(120.0);
-                                }
-                                if ui.button("Olho de peixe").clicked() {
-                                    self.push_undo();
-                                    self.fisheye(0.6);
-                                }
-                                if ui.button("Ondulação").clicked() {
-                                    self.push_undo();
-                                    self.ripple(10.0, 0.05);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Caleidoscópio").clicked() {
-                                    self.push_undo();
-                                    self.kaleidoscope();
-                                }
-                                if ui.button("Derreter 🫠").clicked() {
-                                    self.push_undo();
-                                    self.melt();
-                                }
-                                if ui.button("Eco / Rastros").clicked() {
-                                    self.push_undo();
-                                    self.echo_trails();
-                                }
-                                if ui.button("Aberração radial").clicked() {
-                                    self.push_undo();
-                                    self.radial_aberration();
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🤪 Glitch absurdo / bizarro").color(Color32::from_rgb(57, 255, 20)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("DATAMOSH").clicked() {
-                                    self.push_undo();
-                                    self.datamosh();
-                                }
-                                if ui.button("Barras glitch").clicked() {
-                                    self.push_undo();
-                                    self.glitch_bars();
-                                }
-                                if ui.button("Embaralhar linhas").clicked() {
-                                    self.push_undo();
-                                    self.shuffle_rows();
-                                }
-                                if ui.button("Ácido 🌈").clicked() {
-                                    self.push_undo();
-                                    self.acid_trip();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Matiz por linha").clicked() {
-                                    self.push_undo();
-                                    self.hue_shift_rows();
-                                }
-                                if ui.button("Trocar canais").clicked() {
-                                    self.push_undo();
-                                    self.channel_swap();
-                                }
-                                if ui.button("Solarizar").clicked() {
-                                    self.push_undo();
-                                    self.solarize(128);
-                                }
-                                if ui.button("Bordas (Sobel)").clicked() {
-                                    self.push_undo();
-                                    self.sobel_edge();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Relevo").clicked() {
-                                    self.push_undo();
-                                    self.emboss();
-                                }
-                                if ui.button("Meio-tom").clicked() {
-                                    self.push_undo();
-                                    self.halftone(6);
-                                }
-                            });
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("👁 Só visual (não grava na imagem)").color(Color32::from_rgb(255, 235, 0)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.checkbox(&mut self.show_scanlines, "Mostrar scanlines na tela");
-                            ui.checkbox(&mut self.live_glitch, "Glitch ao vivo na tela (animado)");
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("🎨 Dithering").color(Color32::from_rgb(185, 103, 255)).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.label("Modo (difusão de erro / ordenado):");
-                            for chunk in [
-                                [DitherMode::FloydSteinberg, DitherMode::Atkinson, DitherMode::Jarvis, DitherMode::Stucki].as_slice(),
-                                [DitherMode::Burkes, DitherMode::Sierra3, DitherMode::Sierra2, DitherMode::SierraLite].as_slice(),
-                                [DitherMode::Bayer2, DitherMode::Bayer4, DitherMode::Bayer8, DitherMode::Bayer16].as_slice(),
-                                [DitherMode::Clustered, DitherMode::RandomNoise, DitherMode::Threshold].as_slice(),
-                            ] {
-                                ui.horizontal(|ui| {
-                                    for m in chunk {
-                                        ui.selectable_value(&mut self.dither_mode, *m, m.name());
-                                    }
-                                });
-                            }
-                            ui.label("Paleta:");
-                            for chunk in [
-                                [DitherPalette::Cores, DitherPalette::Cinza, DitherPalette::PretoBranco, DitherPalette::PaletaXP].as_slice(),
-                                [DitherPalette::GameBoy, DitherPalette::Cga, DitherPalette::Pico8, DitherPalette::Commodore64].as_slice(),
-                                [DitherPalette::ZxSpectrum, DitherPalette::Sepia, DitherPalette::Vaporwave, DitherPalette::Matrix].as_slice(),
-                                [DitherPalette::Fire, DitherPalette::Ansi].as_slice(),
-                            ] {
-                                ui.horizontal(|ui| {
-                                    for pal in chunk {
-                                        ui.selectable_value(&mut self.dither_palette, *pal, pal.name());
-                                    }
-                                });
-                            }
-                            ui.add(egui::Slider::new(&mut self.dither_levels, 2..=8).text("Níveis de cor"));
-                            if ui.button("🎨  Aplicar dithering na camada ativa").clicked() {
-                                self.push_undo();
-                                let (m, pal, lv) = (self.dither_mode, self.dither_palette, self.dither_levels);
-                                self.apply_dither(m, pal, lv);
-                            }
-                        });
-                    });
-                    ui.separator();
-                    if ui.button("Fechar Glitch Lab").clicked() {
-                        self.show_glitch = false;
-                    }
-                });
-        }
-
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
-    }
-}
-
-// Baixa uma imagem pela URL usando a API nativa do Windows
-// (URLDownloadToFile, do Internet Explorer/Edge — usa o TLS do sistema).
-// Sem dependência extra. Só existe no Windows — o fallback por URL só
-// é usado lá mesmo.
-#[cfg(windows)]
-fn download_image(url: &str) -> Result<RgbaImage, String> {
-    use windows_sys::Win32::System::Com::Urlmon::URLDownloadToFileW;
-    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-    let tmp = std::env::temp_dir()
-        .join(format!("cybergrunge-paste-{}.tmp", std::process::id()));
-    let tmp_w: Vec<u16> = tmp
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hr = unsafe {
-        URLDownloadToFileW(
-            std::ptr::null_mut(),
-            url_w.as_ptr(),
-            tmp_w.as_ptr(),
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if hr != 0 {
-        return Err(format!("download falhou (código {:#x})", hr));
-    }
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&tmp);
-    image::load_from_memory(&bytes)
-        .map(|i| i.to_rgba8())
-        .map_err(|e| e.to_string())
-}
-
-// ================= ÁREA DE TRANSFERÊNCIA NATIVA DO WINDOWS =================
-// O arboard só lê PNG e DIBV5 no Windows. Este módulo lê os mesmos
-// formatos direto da API do Windows (e ainda o CF_DIB do Firefox),
-// sem desistir no primeiro formato que falhar, e extrai a URL da
-// imagem do "HTML Format" que o navegador coloca junto.
-#[cfg(windows)]
-mod win_clipboard {
-    use image::RgbaImage;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatA,
-    };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5};
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    struct ClipboardGuard;
-    impl ClipboardGuard {
-        fn open() -> Option<Self> {
-            unsafe {
-                if OpenClipboard(std::ptr::null_mut()) == 0 {
-                    None
-                } else {
-                    Some(ClipboardGuard)
-                }
-            }
-        }
-    }
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CloseClipboard();
-            }
-        }
-    }
-
-    fn register_format(name: &str) -> u32 {
-        let c = std::ffi::CString::new(name).unwrap();
-        unsafe { RegisterClipboardFormatA(c.as_ptr() as *const u8) }
-    }
-
-    fn read_format(fmt: u32) -> Option<Vec<u8>> {
-        let _guard = ClipboardGuard::open()?;
-        unsafe {
-            if IsClipboardFormatAvailable(fmt) == 0 {
-                return None;
-            }
-            let h = GetClipboardData(fmt);
-            if h.is_null() {
-                return None;
-            }
-            let ptr = GlobalLock(h as HANDLE);
-            if ptr.is_null() {
-                return None;
-            }
-            let size = GlobalSize(h as HANDLE);
-            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
-            GlobalUnlock(h as HANDLE);
-            Some(bytes)
-        }
-    }
-
-    pub fn read_image() -> Result<RgbaImage, String> {
-        // 1) PNG (Chrome/Edge colocam a imagem em PNG)
-        let png_fmt = register_format("PNG");
-        if png_fmt != 0 {
-            if let Some(bytes) = read_format(png_fmt) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    return Ok(img.to_rgba8());
-                }
-                // PNG presente mas inválido: NÃO desiste, cai para o DIB.
-            }
-        }
-        // 2) DIBV5 (Chrome/Edge) e DIB (Firefox)
-        for fmt in [CF_DIBV5 as u32, CF_DIB as u32] {
-            if let Some(bytes) = read_format(fmt) {
-                if let Ok(img) = decode_dib(&bytes) {
-                    return Ok(img);
-                }
-            }
-        }
-        Err("nenhum formato de imagem (PNG/DIBV5/DIB) na área de transferência".to_string())
-    }
-
-    fn decode_dib(dib: &[u8]) -> Result<RgbaImage, String> {
-        if dib.len() < 4 {
-            return Err("DIB curto demais".into());
-        }
-        let header_size = u32::from_le_bytes(dib[0..4].try_into().unwrap()) as usize;
-        if header_size == 0 || dib.len() < header_size {
-            return Err("DIB inválido".into());
-        }
-        // O DIB é um BMP sem o cabeçalho de arquivo de 14 bytes: monta um.
-        let mut bmp = Vec::with_capacity(14 + dib.len());
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
-        bmp.extend_from_slice(&[0u8; 4]);
-        bmp.extend_from_slice(&((14 + header_size) as u32).to_le_bytes());
-        bmp.extend_from_slice(dib);
-        image::load_from_memory(&bmp)
-            .map(|i| i.to_rgba8())
-            .map_err(|e| e.to_string())
-    }
-
-    // Extrai a primeira URL de imagem (src="https://...") do "HTML Format"
-    // que o navegador coloca na área de transferência junto com a imagem.
-    pub fn read_html_image_url() -> Option<String> {
-        let fmt = register_format("HTML Format");
-        if fmt == 0 {
-            return None;
-        }
-        let bytes = read_format(fmt)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let b = text.as_bytes();
-        let mut i = 0;
-        while i + 4 <= b.len() {
-            if (b[i] | 32) == b's' && (b[i + 1] | 32) == b'r' && (b[i + 2] | 32) == b'c' && b[i + 3] == b'=' {
-                let mut j = i + 4;
-                while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\n' || b[j] == b'\r') {
-                    j += 1;
-                }
-                if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
-                    let q = b[j];
-                    let start = j + 1;
-                    let mut k = start;
-                    while k < b.len() && b[k] != q {
-                        k += 1;
-                    }
-                    let url = &text[start..k];
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        return Some(url.to_string());
-                    }
-                }
-                i = j + 1;
-            } else {
-                i += 1;
-            }
-        }
-        None
     }
 }
 
@@ -9997,6 +6088,247 @@ mod tests_v9 {
         app.delete_version(1);
         assert_eq!(app.versions.len(), 1);
         assert_eq!(app.versions[0].number, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_v11 {
+    use super::*;
+
+    fn test_app_4x4() -> PaintApp {
+        let mut app = PaintApp::default();
+        // Gradiente 4x4 conhecido, para o dithering ter o que difundir.
+        let mut img = RgbaImage::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = (x * 64 + y * 16) as u8;
+                img.put_pixel(x, y, Rgba([v, 200u8.saturating_sub(v), 100, 255]));
+            }
+        }
+        app.layers = vec![Layer {
+            name: "Fundo".to_string(),
+            image: img,
+            visible: true,
+            opacity: 1.0,
+            fill: 1.0,
+            blend: BlendMode::Normal,
+            offset: (0, 0),
+            locked: false,
+        }];
+        app.canvas = RgbaImage::new(4, 4);
+        app.active_layer = 0;
+        app
+    }
+
+    fn pixels_joined(app: &PaintApp) -> String {
+        app.layers[0]
+            .image
+            .pixels()
+            .map(|p| format!("{},{},{}", p[0], p[1], p[2]))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Golden test (v11): quantização de um pixel fixo em cada paleta.
+    #[test]
+    fn quantize_pixel_matches_golden() {
+        let golden: [(DitherPalette, [f32; 3]); 14] = [
+            (DitherPalette::Cores, [170.0, 0.0, 170.0]),
+            (DitherPalette::Cinza, [85.0, 85.0, 85.0]),
+            (DitherPalette::PretoBranco, [0.0, 0.0, 0.0]),
+            (DitherPalette::PaletaXP, [163.0, 73.0, 164.0]),
+            (DitherPalette::GameBoy, [151.0, 151.0, 151.0]),
+            (DitherPalette::Cga, [170.0, 0.0, 170.0]),
+            (DitherPalette::Pico8, [255.0, 0.0, 77.0]),
+            (DitherPalette::Commodore64, [204.0, 68.0, 204.0]),
+            (DitherPalette::ZxSpectrum, [215.0, 0.0, 215.0]),
+            (DitherPalette::Sepia, [162.0, 122.0, 60.0]),
+            (DitherPalette::Vaporwave, [255.0, 0.0, 110.0]),
+            (DitherPalette::Matrix, [180.0, 255.0, 180.0]),
+            (DitherPalette::Fire, [220.0, 80.0, 0.0]),
+            (DitherPalette::Ansi, [170.0, 0.0, 170.0]),
+        ];
+        for (pal, want) in golden {
+            let got = PaintApp::quantize_pixel([200.0, 30.0, 130.0], pal, 4);
+            assert_eq!(got, want, "paleta {:?}", pal);
+        }
+    }
+
+    /// Golden test (v11): cada modo de dithering aplicado numa imagem
+    /// 4x4 fixa (paleta Cores, 4 níveis) tem que devolver estes pixels.
+    #[test]
+    fn dither_modes_match_golden() {
+        let golden: [(DitherMode, &str); 15] = [
+            (DitherMode::FloydSteinberg, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,170 255,0,85 0,170,85 85,85,85 170,85,85 170,0,85 85,170,85 85,85,170 170,0,85 255,0,85"),
+            (DitherMode::Atkinson, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 255,0,85 0,170,85 85,85,85 170,85,85 255,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::Jarvis, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,85 85,85,85 170,0,170 255,0,85"),
+            (DitherMode::Stucki, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 255,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,85 85,85,85 170,0,170 255,0,85"),
+            (DitherMode::Burkes, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 255,0,85 0,170,85 85,85,85 170,85,170 170,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::Sierra3, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 255,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,85 85,85,85 170,0,170 255,0,85"),
+            (DitherMode::Sierra2, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 255,0,85 0,170,85 85,85,85 170,85,170 255,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::SierraLite, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,170 255,0,85 0,170,85 85,85,85 170,85,85 170,0,85 85,170,85 85,85,170 170,0,85 255,0,85"),
+            (DitherMode::Bayer2, "0,170,85 85,170,85 85,0,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::Bayer4, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,170 85,85,85 170,85,85 255,0,85"),
+            (DitherMode::Bayer8, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,170 85,85,85 170,85,85 255,0,85"),
+            (DitherMode::Bayer16, "0,170,85 85,170,85 85,85,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,170 85,85,85 170,85,85 255,0,85"),
+            (DitherMode::Clustered, "0,255,170 85,170,85 170,85,85 170,0,85 0,170,85 85,170,85 170,85,85 170,0,85 85,170,85 85,85,85 170,0,85 170,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::RandomNoise, "0,170,85 85,170,85 170,85,170 170,0,85 0,170,85 85,170,85 85,0,85 170,0,85 85,170,170 85,170,85 170,85,170 255,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+            (DitherMode::Threshold, "0,170,85 85,170,85 170,85,85 170,0,85 0,170,85 85,85,85 170,85,85 170,0,85 0,170,85 85,85,85 170,0,85 255,0,85 85,170,85 85,85,85 170,0,85 255,0,85"),
+        ];
+        for (mode, want) in golden {
+            let mut app = test_app_4x4();
+            app.apply_dither(mode, DitherPalette::Cores, 4);
+            assert_eq!(pixels_joined(&app), want, "modo {:?}", mode);
+        }
+    }
+
+    /// Undo com limite (v11): 35 estados empilhados -> ficam 30.
+    #[test]
+    fn undo_history_is_capped_at_30() {
+        let mut app = PaintApp::default();
+        for _ in 0..35 {
+            app.push_undo();
+        }
+        assert_eq!(app.undo.len(), MAX_UNDO);
+        assert_eq!(MAX_UNDO, 30);
+        // O redo também respeita o limite.
+        for _ in 0..35 {
+            app.undo();
+        }
+        assert_eq!(app.undo.len(), 0);
+        for _ in 0..35 {
+            app.redo();
+        }
+        assert_eq!(app.undo.len(), MAX_UNDO);
+    }
+
+    /// Formato .cgr v2 (v11): roundtrip guarda camadas, arquivo v10
+    /// ("CGR1", sem versão) continua abrindo e versão desconhecida erra.
+    #[test]
+    fn cgr_v2_roundtrip_and_legacy_v1_load() {
+        let mut app = PaintApp::default();
+        app.layers[0].image.put_pixel(0, 0, Rgba([9, 8, 7, 255]));
+        let bytes = app.serialize_project().unwrap();
+        assert_eq!(&bytes[..4], b"CGR2");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), CGR_FORMAT_VERSION);
+        let (layers, active, cw, ch) = PaintApp::deserialize_project(&bytes).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].image.get_pixel(0, 0), &Rgba([9, 8, 7, 255]));
+        assert_eq!((active, cw, ch), (0, 800, 600));
+
+        // Arquivo legado v10: mesmo layout, mas magic CGR1 sem versão.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"CGR1");
+        legacy.extend_from_slice(&32u32.to_le_bytes());
+        legacy.extend_from_slice(&32u32.to_le_bytes());
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        let layer = Layer::new("Fundo", 32, 32, Some(Rgba([1, 2, 3, 255])));
+        let name = layer.name.as_bytes();
+        legacy.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(name);
+        legacy.extend_from_slice(&0i32.to_le_bytes());
+        legacy.extend_from_slice(&0i32.to_le_bytes());
+        legacy.extend_from_slice(&1.0f32.to_le_bytes());
+        legacy.extend_from_slice(&1.0f32.to_le_bytes());
+        legacy.push(0u8);
+        legacy.push(1u8);
+        legacy.push(0u8);
+        let png = png_bytes_of(&layer.image).unwrap();
+        legacy.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&png);
+        let (layers, _, cw, ch) = PaintApp::deserialize_project(&legacy).unwrap();
+        assert_eq!((layers.len(), cw, ch), (1, 32, 32));
+        assert_eq!(layers[0].image.get_pixel(0, 0), &Rgba([1, 2, 3, 255]));
+
+        // Versão de formato desconhecida -> erro, não pânico.
+        let mut future = bytes.clone();
+        future[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(PaintApp::deserialize_project(&future).is_err());
+    }
+
+    /// Autosave (v11): grava o backup, restaurar traz os pixels de
+    /// volta e apaga o backup; sem alterações não grava nada.
+    #[test]
+    fn autosave_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "cybergrunge-v11-autosave-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("capa.png");
+        let mut app = PaintApp::default();
+        app.file_path = Some(file.clone());
+        app.layers[0].image.put_pixel(0, 0, Rgba([11, 22, 33, 255]));
+        app.dirty = true;
+        app.do_autosave();
+        let backup = PaintApp::autosave_path_for(Some(&file));
+        assert!(backup.is_file(), "backup não foi criado");
+        // Muda tudo e restaura: volta o pixel do backup.
+        app.layers[0].image.put_pixel(0, 0, Rgba([0, 0, 0, 255]));
+        app.restore_autosave(&backup);
+        assert_eq!(app.layers[0].image.get_pixel(0, 0), &Rgba([11, 22, 33, 255]));
+        assert!(app.dirty, "restaurar marca como alterado");
+        assert!(!backup.exists(), "backup é apagado após restaurar");
+        // Sem alterações, não grava backup.
+        let mut app2 = PaintApp::default();
+        app2.file_path = Some(file.clone());
+        app2.dirty = false;
+        app2.do_autosave();
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Histórico (v11): pular para um estado antigo e voltar ao atual.
+    #[test]
+    fn history_jump_moves_between_states() {
+        let mut app = PaintApp::default();
+        app.push_undo();
+        app.layers[0].image.put_pixel(0, 0, Rgba([1, 0, 0, 255]));
+        app.push_undo();
+        app.layers[0].image.put_pixel(0, 0, Rgba([2, 0, 0, 255]));
+        app.push_undo();
+        app.layers[0].image.put_pixel(0, 0, Rgba([3, 0, 0, 255]));
+        // undo = [orig, [1], [2]], atual = [3].
+        app.jump_to_history(0);
+        assert_eq!(app.layers[0].image.get_pixel(0, 0), &Rgba([255, 255, 255, 255]));
+        app.jump_to_history(2);
+        assert_eq!(app.layers[0].image.get_pixel(0, 0), &Rgba([2, 0, 0, 255]));
+        app.jump_to_history(3);
+        assert_eq!(app.layers[0].image.get_pixel(0, 0), &Rgba([3, 0, 0, 255]));
+    }
+
+    /// SHA-256 (v11): vetores conhecidos + parse do SHA256SUMS.
+    #[test]
+    fn sha256_known_vectors_and_sums_parse() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  cybergrunge-v11-windows.zip
+                    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  outro.txt
+";
+        assert_eq!(
+            parse_sha256sums(sums).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_sha256sums("sem hash aqui
+").is_none());
+        // Verificação de arquivo: confere e não confere.
+        let dir = std::env::temp_dir().join("cybergrunge-v11-sha");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.bin");
+        std::fs::write(&f, b"abc").unwrap();
+        assert!(verify_file_sha256(&f, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap());
+        assert!(!verify_file_sha256(&f, "0000000000000000000000000000000000000000000000000000000000000000").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
