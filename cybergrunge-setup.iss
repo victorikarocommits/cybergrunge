@@ -1,6 +1,6 @@
-; cybergrunge — instalador Windows (Inno Setup, v13)
+; cybergrunge — instalador Windows (Inno Setup, v14)
 ; ======================================================
-; Gera o Cybergrunge-Setup-v13.exe: assistente de instalação,
+; Gera o Cybergrunge-Setup-v14.exe: assistente de instalação,
 ; pasta padrão C:\Program Files\Cybergrunge, atalhos no Menu Iniciar
 ; e na Área de Trabalho, e desinstalador (Painel de Controle).
 ;
@@ -10,10 +10,10 @@
 ;      (gera target\release\cybergrunge.exe e cybergrunge-updater.exe).
 ;   3. Abra este arquivo no Inno Setup Compiler e clique em Build >
 ;      Compile (ou rode: iscc cybergrunge-setup.iss).
-;   4. O instalador sai em installer\Cybergrunge-Setup-v13.exe.
+;   4. O instalador sai em installer\Cybergrunge-Setup-v14.exe.
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
-; compilar/desenvolver, use o zip cybergrunge-v13-windows.zip, que
+; compilar/desenvolver, use o zip cybergrunge-v14-windows.zip, que
 ; traz Cargo.toml + todos os src/*.rs.
 ;
 ; Os arquivos de origem abaixo são relativos à pasta deste .iss
@@ -21,8 +21,8 @@
 ; (assets\icon.ico) — o mesmo do .exe e da janela.
 
 #define MyAppName "cybergrunge"
-#define MyAppVersion "13"
-#define MyAppVersionInfo "13.0.0.0"
+#define MyAppVersion "14"
+#define MyAppVersionInfo "14.0.0.0"
 #define MyAppPublisher "Victor Ícaro"
 #define MyAppURL "https://github.com/victorikarocommits/cybergrunge"
 #define MyAppExeName "cybergrunge.exe"
@@ -45,7 +45,7 @@ SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; O instalador sai na pasta installer\ (ao lado do projeto).
 OutputDir=installer
-OutputBaseFilename=Cybergrunge-Setup-v13
+OutputBaseFilename=Cybergrunge-Setup-v14
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -54,7 +54,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 ; Mostra a versão na tela do assistente.
-VersionInfoDescription=cybergrunge v13 — editor de imagem cyber grunge
+VersionInfoDescription=cybergrunge v14 — editor de imagem cyber grunge
 
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
