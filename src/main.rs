@@ -62,7 +62,7 @@ const MAX_UNDO: usize = 30;
 // "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
 // baixa o código novo, recompila com cargo, troca o .exe (com
 // backup) e relança o app — sem cmd manual (v12).
-const APP_VERSION: crate::update::Version = (14, 0, 1);
+const APP_VERSION: crate::update::Version = (14, 0, 2);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
