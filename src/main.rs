@@ -62,7 +62,7 @@ const MAX_UNDO: usize = 30;
 // "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
 // baixa o código novo, recompila com cargo, troca o .exe (com
 // backup) e relança o app — sem cmd manual (v12).
-const APP_VERSION: crate::update::Version = (14, 0, 2);
+const APP_VERSION: crate::update::Version = (14, 1, 0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
@@ -4959,6 +4959,34 @@ impl PaintApp {
     }
 
     fn open_image_path(&mut self, path: &std::path::Path) {
+        // Projeto cybergrunge photo (.cgp; legado .cgr também abre)
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext == "cgp" || ext == "cgr" {
+            match std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| Self::deserialize_project(&b))
+            {
+                Ok((layers, active, cw, ch)) => {
+                    self.push_undo();
+                    self.layers = layers;
+                    self.active_layer = active.min(self.layers.len().saturating_sub(1));
+                    self.fix_layer_selection();
+                    self.canvas = RgbaImage::new(cw, ch);
+                    self.sync_canvas();
+                    self.texture_dirty = true;
+                    self.dirty = false;
+                    self.file_path = Some(path.to_path_buf());
+                    self.status = format!("Projeto aberto: {}", path.display());
+                }
+                Err(e) => {
+                    self.status = format!("Não consegui abrir o projeto {}: {}", path.display(), e)
+                }
+            }
+            return;
+        }
         match image::open(path) {
             Ok(img) => {
                 let rgba = img.to_rgba8();
@@ -5002,6 +5030,7 @@ impl PaintApp {
 
     fn open_file(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Projeto cybergrunge photo (.cgp)", &["cgp", "cgr"])
             .add_filter(
                 "Imagens",
                 &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "tga", "qoi", "pnm", "pbm", "pgm", "ppm", "dds"],
@@ -5064,6 +5093,7 @@ impl PaintApp {
         let path = match path {
             Some(p) => Some(p),
             None => rfd::FileDialog::new()
+                .add_filter("Projeto cybergrunge photo (.cgp)", &["cgp"])
                 .add_filter("PNG", &["png"])
                 .add_filter("JPEG", &["jpg", "jpeg"])
                 .add_filter("BMP", &["bmp"])
@@ -5091,7 +5121,17 @@ impl PaintApp {
             } else {
                 self.canvas.clone()
             };
-            match img.save(&path) {
+            let is_project = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase() == "cgp")
+                .unwrap_or(false);
+            let save_result = if is_project {
+                self.serialize_project()
+                    .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+            } else {
+                img.save(&path).map_err(|e| e.to_string())
+            };
+            match save_result {
                 Ok(()) => {
                     self.file_path = Some(path.clone());
                     self.dirty = false;
@@ -5104,9 +5144,9 @@ impl PaintApp {
     }
 
     // ================= AUTOSAVE / RECUPERAÇÃO DE CRASH (v11) =================
-    // Backup automático do projeto (.cgr, formato v2) a cada 5 minutos
+    // Backup automático do projeto (.cgp, formato v2) a cada 5 minutos
     // e ao fechar, se houver alterações não salvas. O backup fica ao
-    // lado do arquivo atual ("<nome>.autosave.cgr") ou, se o trabalho
+    // lado do arquivo atual ("<nome>.autosave.cgp") ou, se o trabalho
     // ainda não foi salvo nenhuma vez, na pasta temporária. O arquivo
     // do usuário NUNCA é sobrescrito sem ele confirmar.
     const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -5120,9 +5160,9 @@ impl PaintApp {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "desenho".to_string());
-                p.with_file_name(format!("{}.autosave.cgr", stem))
+                p.with_file_name(format!("{}.autosave.cgp", stem))
             }
-            None => std::env::temp_dir().join("cybergrunge-autosave.cgr"),
+            None => std::env::temp_dir().join("cybergrunge-autosave.cgp"),
         }
     }
 
@@ -5190,7 +5230,7 @@ impl PaintApp {
         }
     }
 
-    /// Restaura as camadas de um backup .cgr (sem tocar no arquivo do
+    /// Restaura as camadas de um backup .cgp (sem tocar no arquivo do
     /// usuário: marca como alterado para ele salvar quando quiser).
     fn restore_autosave(&mut self, path: &std::path::Path) {
         match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
@@ -5251,7 +5291,7 @@ impl PaintApp {
             let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
                 continue;
             };
-            if fname.ends_with(".cgr") {
+            if fname.ends_with(".cgp") || fname.ends_with(".cgr") {
                 continue;
             }
             let Some((number, timestamp)) = parse_version_filename(&fname) else {
@@ -5259,8 +5299,15 @@ impl PaintApp {
             };
             let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let project_path = {
-                let pp = dir.join(format!("{}.cgr", stem));
-                if pp.is_file() { Some(pp) } else { None }
+                let pp = dir.join(format!("{}.cgp", stem));
+                let legacy = dir.join(format!("{}.cgr", stem));
+                if pp.is_file() {
+                    Some(pp)
+                } else if legacy.is_file() {
+                    Some(legacy)
+                } else {
+                    None
+                }
             };
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
             let (width, height) = match image::ImageReader::open(&p) {
@@ -5317,7 +5364,7 @@ impl PaintApp {
         }
         // Instantâneo das camadas, p/ restaurar editável depois.
         let stem = version_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let project_path = dir.join(format!("{}.cgr", stem));
+        let project_path = dir.join(format!("{}.cgp", stem));
         match self.serialize_project() {
             Ok(bytes) => {
                 let _ = std::fs::write(&project_path, bytes);
@@ -5372,7 +5419,7 @@ impl PaintApp {
                 }
             }
         }
-        // Sem .cgr: volta como imagem única (sem camadas), sem trocar
+        // Sem .cgp: volta como imagem única (sem camadas), sem trocar
         // o caminho do arquivo atual.
         let saved = self.file_path.clone();
         let path = v.path.clone();
@@ -5412,7 +5459,7 @@ impl PaintApp {
         let _ = dir;
     }
 
-    /// Formato .cgr v2 (v11, só p/ as versões): magic "CGR2" + versão do
+    /// Formato .cgp v2 (v11, só p/ as versões): magic "CGR2" + versão do
     /// formato (u32) + tela + camadas, cada camada com um PNG embutido.
     /// Sem dependência nova.
     fn serialize_project(&self) -> Result<Vec<u8>, String> {
@@ -5483,12 +5530,12 @@ impl PaintApp {
             let fmt = rd_u32(bytes, &mut cur)?;
             if fmt != CGR_FORMAT_VERSION {
                 return Err(format!(
-                    "arquivo .cgr de formato v{} (este app lê até v{})",
+                    "arquivo .cgp de formato v{} (este app lê até v{})",
                     fmt, CGR_FORMAT_VERSION
                 ));
             }
         } else if magic != CGR_MAGIC_V1 {
-            return Err("arquivo .cgr inválido".into());
+            return Err("arquivo .cgp inválido".into());
         }
         // A partir daqui o layout é o mesmo nas duas versões: o v1 não
         // tinha o campo de versão, o v2 já o consumiu acima.
@@ -5497,7 +5544,7 @@ impl PaintApp {
         let active = rd_u32(bytes, &mut cur)? as usize;
         let count = rd_u32(bytes, &mut cur)?;
         if count > 512 {
-            return Err("arquivo .cgr com camadas demais".into());
+            return Err("arquivo .cgp com camadas demais".into());
         }
         let mut layers = Vec::new();
         for _ in 0..count {
@@ -5534,7 +5581,7 @@ impl PaintApp {
             cur += 4;
             let count = rd_u32(bytes, &mut cur)?;
             if count > 512 {
-                return Err("arquivo .cgr com textos demais".into());
+                return Err("arquivo .cgp com textos demais".into());
             }
             for _ in 0..count {
                 let idx = rd_u32(bytes, &mut cur)? as usize;
@@ -5560,7 +5607,7 @@ impl PaintApp {
             }
         }
         if layers.is_empty() {
-            return Err("arquivo .cgr sem camadas".into());
+            return Err("arquivo .cgp sem camadas".into());
         }
         Ok((layers, active, cw, ch))
     }
@@ -6620,7 +6667,7 @@ mod tests_v9 {
         let msg1 = app.record_version(&saved);
         assert!(msg1.contains("v001"), "primeira versão: {}", msg1);
         assert_eq!(app.versions.len(), 1);
-        assert!(app.versions[0].project_path.is_some(), "versão guarda o .cgr com camadas");
+        assert!(app.versions[0].project_path.is_some(), "versão guarda o .cgp com camadas");
         // Salvar de novo sem mudar nada não duplica.
         let msg2 = app.record_version(&saved);
         assert!(msg2.contains("sem mudanças"), "dedupe: {}", msg2);
@@ -6756,10 +6803,10 @@ mod tests_v11 {
         assert_eq!(app.undo.len(), MAX_UNDO);
     }
 
-    /// Formato .cgr v2 (v11): roundtrip guarda camadas, arquivo v10
+    /// Formato .cgp v2 (v11): roundtrip guarda camadas, arquivo v10
     /// ("CGR1", sem versão) continua abrindo e versão desconhecida erra.
     #[test]
-    fn cgr_v2_roundtrip_and_legacy_v1_load() {
+    fn cgp_v2_roundtrip_and_legacy_v1_load() {
         let mut app = PaintApp::default();
         app.layers[0].image.put_pixel(0, 0, Rgba([9, 8, 7, 255]));
         let bytes = app.serialize_project().unwrap();

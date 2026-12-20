@@ -119,7 +119,7 @@ impl TextMode {
         }
     }
 
-    /// Serialização p/ o .cgr (v12): o modo do texto da camada.
+    /// Serialização p/ o .cgp (v12): o modo do texto da camada.
     pub(crate) fn to_u8(&self) -> u8 {
         match self {
             TextMode::Normal => 0,
