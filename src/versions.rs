@@ -1,10 +1,10 @@
-// Controle de versões: FileVersion + formato .cgr + helpers.
+// Controle de versões: FileVersion + formato .cgp + helpers.
 
 use image::RgbaImage;
 
 // ================= CONTROLE DE VERSÕES (v9) =================
 // Cada Salvar (Ctrl+S) guarda uma cópia do arquivo salvo + um
-// instantâneo das camadas (.cgr) numa pasta "<nome>.versoes/" ao lado
+// instantâneo das camadas (.cgp) numa pasta "<nome>.versoes/" ao lado
 // do arquivo. A lista é lida do disco, então as versões sobrevivem
 // a fechar e reabrir o app — e restaurar traz as camadas de volta.
 #[derive(Clone, Debug)]
@@ -47,7 +47,7 @@ pub(crate) fn png_bytes_of(img: &RgbaImage) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Formato .cgr v2 (v11): magic "CGR2" + versão do formato (u32) +
+/// Formato .cgp v2 (v11): magic "CGR2" + versão do formato (u32) +
 /// o layout antigo (tela + camadas, cada camada com um PNG embutido).
 /// Arquivos v10 ("CGR1", sem campo de versão) continuam abrindo.
 pub(crate) const CGR_MAGIC_V1: &[u8; 4] = b"CGR1";
@@ -99,7 +99,7 @@ pub(crate) fn parse_version_filename(name: &str) -> Option<(u32, String)> {
 
 pub(crate) fn rd_u32(b: &[u8], cur: &mut usize) -> Result<u32, String> {
     if *cur + 4 > b.len() {
-        return Err("arquivo .cgr truncado".into());
+        return Err("arquivo .cgp truncado".into());
     }
     let v = u32::from_le_bytes(b[*cur..*cur + 4].try_into().unwrap());
     *cur += 4;
@@ -113,7 +113,7 @@ pub(crate) fn rd_f32(b: &[u8], cur: &mut usize) -> Result<f32, String> {
 }
 pub(crate) fn rd_bytes<'a>(b: &'a [u8], cur: &mut usize, n: usize) -> Result<&'a [u8], String> {
     if *cur + n > b.len() {
-        return Err("arquivo .cgr truncado".into());
+        return Err("arquivo .cgp truncado".into());
     }
     let out = &b[*cur..*cur + n];
     *cur += n;
