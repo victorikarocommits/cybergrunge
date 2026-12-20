@@ -4,6 +4,10 @@
 // conta-gotas, spray, linha, retângulo e elipse.
 // Cores no estilo XP, desfazer/refazer, zoom, abrir/salvar PNG/JPG/BMP.
 
+// Sem janela de terminal no Windows (release): o app é só a janela
+// dele (v13 — antes abria um terminal junto).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use image::{Rgba, RgbaImage};
 use std::collections::VecDeque;
@@ -58,7 +62,7 @@ const MAX_UNDO: usize = 30;
 // "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
 // baixa o código novo, recompila com cargo, troca o .exe (com
 // backup) e relança o app — sem cmd manual (v12).
-const APP_VERSION: u32 = 12;
+const APP_VERSION: u32 = 13;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
