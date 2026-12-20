@@ -13,8 +13,18 @@ pub(crate) const UPDATE_SHA256_URL: &str =
 /// Resultado completo da checagem de atualização (v11): a versão
 /// remota e, quando o repo publica o SHA256SUMS, o hash esperado do
 /// artefato da nova versão (para o usuário conferir após baixar).
+/// Versão (maior, funcionalidade, correção). Regra do Victor:
+/// super mega atualização sobe o primeiro (3.0.0), funcionalidade nova sobe o meio (2.1.0), correção de bug sobe
+/// o fim (2.0.01, 2.0.02...).
+pub(crate) type Version = (u32, u32, u32);
+
+/// "14.0.01" — correção sempre com dois dígitos.
+pub(crate) fn fmt_version(v: Version) -> String {
+    format!("{}.{}.{:02}", v.0, v.1, v.2)
+}
+
 pub(crate) struct UpdateCheck {
-    pub(crate) version: Result<u32, String>,
+    pub(crate) version: Result<Version, String>,
     pub(crate) sha256: Option<String>,
     pub(crate) sha256_error: Option<String>,
 }
@@ -153,15 +163,19 @@ pub(crate) fn verify_file_sha256(path: &std::path::Path, expected: &str) -> Resu
     Ok(sha256_hex(&data) == expected.to_lowercase())
 }
 
-/// "10", "v10" ou "10 # comentário" -> Some(10). Qualquer outra coisa -> None.
-pub(crate) fn parse_remote_version(text: &str) -> Option<u32> {
+/// "14", "v14.1.0", "14.0.01 # comentário" -> Some((14,0,1)).
+/// Formato antigo (só o maior) continua valendo: "14" -> (14,0,0).
+pub(crate) fn parse_remote_version(text: &str) -> Option<Version> {
     let t = text.trim().trim_start_matches('v').trim_start_matches('V');
-    let num: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num.is_empty() {
-        None
-    } else {
-        num.parse().ok()
-    }
+    let token: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = token.split('.').filter(|p| !p.is_empty());
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    let patch: u32 = parts.next().map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    Some((major, minor, patch))
 }
 
 /// Procura o src/main.rs do projeto perto do .exe (pasta do dev) ou

@@ -62,7 +62,7 @@ const MAX_UNDO: usize = 30;
 // "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
 // baixa o código novo, recompila com cargo, troca o .exe (com
 // backup) e relança o app — sem cmd manual (v12).
-const APP_VERSION: u32 = 14;
+const APP_VERSION: crate::update::Version = (14, 0, 1);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
@@ -114,7 +114,7 @@ struct PaintApp {
     // --- Atualização automática (v10) ---
     update_check_started: bool,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateCheck>>,
-    update_remote: Option<u32>,
+    update_remote: Option<crate::update::Version>,
     update_error: Option<String>,
     show_update: bool,
     /// Hash SHA256 esperado do artefato da nova versão (do SHA256SUMS
@@ -437,7 +437,8 @@ impl PaintApp {
                         self.show_update = true;
                         self.status = format!(
                             "Nova versão disponível: v{} (esta é a v{}).",
-                            remote, APP_VERSION
+                            crate::update::fmt_version(remote),
+                            crate::update::fmt_version(APP_VERSION)
                         );
                     }
                     Ok(remote) => {
@@ -494,7 +495,7 @@ impl PaintApp {
                 "--dir",
                 &exe_dir.to_string_lossy(),
                 "--version",
-                &remote.to_string(),
+                &crate::update::fmt_version(remote),
             ])
             .spawn()
         {
@@ -6584,9 +6585,11 @@ mod tests_v9 {
 
     #[test]
     fn remote_version_parses() {
-        assert_eq!(parse_remote_version("10\n"), Some(10));
-        assert_eq!(parse_remote_version("v11"), Some(11));
-        assert_eq!(parse_remote_version("  12 # nova\n"), Some(12));
+        assert_eq!(parse_remote_version("14\n"), Some((14, 0, 0)));
+        assert_eq!(parse_remote_version("v14.1.0"), Some((14, 1, 0)));
+        assert_eq!(parse_remote_version("  14.0.01 # correção\n"), Some((14, 0, 1)));
+        assert!(parse_remote_version("14.0.03").unwrap() > parse_remote_version("14.0.01").unwrap());
+        assert!(parse_remote_version("14.1.0").unwrap() > parse_remote_version("14.0.99").unwrap());
         assert_eq!(parse_remote_version("sem numero"), None);
         assert_eq!(parse_remote_version(""), None);
     }

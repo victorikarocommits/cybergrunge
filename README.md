@@ -417,3 +417,9 @@ mspaint-xp-rust/
 > já vem com tudo.
 
 Feito para o Victor — divirta-se desenhando. 🖌️
+
+## Versionamento
+
+Regra do Victor: **super mega atualização** sobe o primeiro número
+(14.x → 15.0.0), **funcionalidade nova** sobe o meio (14.1.0) e
+**correção de bug** sobe o fim (14.0.01, 14.0.02...).

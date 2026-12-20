@@ -2579,7 +2579,7 @@ impl eframe::App for PaintApp {
                     ui.label("Feito em Rust com egui / eframe.");
                     ui.label("Desenhe, salve em PNG/JPG/BMP e divirta-se.");
                     ui.label("Dica: botão esquerdo usa a cor 1, o direito usa a cor 2.");
-                    ui.label(format!("Versão: v{} (Ajuda > Verificar atualizações...)", APP_VERSION));
+                    ui.label(format!("Versão: v{} (Ajuda > Verificar atualizações...)", crate::update::fmt_version(APP_VERSION)));
                     if let Some(e) = &self.update_error {
                         ui.label(format!("Não consegui verificar atualização: {}", e));
                     }
@@ -2598,7 +2598,8 @@ impl eframe::App for PaintApp {
                 .show(ctx, |ui| {
                     ui.label(format!(
                         "Saiu a versão v{} no GitHub (esta é a v{}).",
-                        remote, APP_VERSION
+                        crate::update::fmt_version(remote),
+                        crate::update::fmt_version(APP_VERSION)
                     ));
                     ui.label("O app vai fechar e abrir o atualizador, que baixa o código novo, recompila com cargo, instala a nova versão e abre o app de novo — sem você precisar abrir o cmd. O .exe antigo fica guardado como backup até a atualização dar certo.");
                     // Verificação de integridade (v11): o hash vem do
