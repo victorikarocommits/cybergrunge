@@ -1,6 +1,6 @@
-; cybergrunge — instalador Windows (NSIS, v14.1.0)
+; cybergrunge — instalador Windows (NSIS, v14.1.01)
 ; ======================================================
-; Gera o Cybergrunge-Setup-v14.1.0.exe: assistente de instalação,
+; Gera o Cybergrunge-Setup-v14.1.01.exe: assistente de instalação,
 ; pasta padrão C:\Program Files\Cybergrunge, atalhos no Menu Iniciar
 ; e na Área de Trabalho, e desinstalador (Painel de Controle).
 ;
@@ -12,14 +12,14 @@
 ;   1. Compile o app p/ Windows: cargo build --release --target x86_64-pc-windows-gnu
 ;      (gera target\x86_64-pc-windows-gnu\release\cybergrunge.exe e cybergrunge-updater.exe)
 ;   2. Rode: makensis cybergrunge-setup.nsi
-;   3. O instalador sai em installer\Cybergrunge-Setup-v14.1.0.exe
+;   3. O instalador sai em installer\Cybergrunge-Setup-v14.1.01.exe
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
-; compilar/desenvolver, use o zip cybergrunge-v14.1.0-windows.zip, que
+; compilar/desenvolver, use o zip cybergrunge-v14.1.01-windows.zip, que
 ; traz Cargo.toml + todos os src/*.rs.
 
 !define APP_NAME "cybergrunge"
-!define APP_VERSION "14.1.0"
+!define APP_VERSION "14.1.01"
 !define APP_PUBLISHER "Victor Ícaro"
 !define APP_URL "https://github.com/victorikarocommits/cybergrunge"
 !define APP_EXE "cybergrunge.exe"
@@ -29,7 +29,7 @@
 !include "FileFunc.nsh"
 
 Name "${APP_NAME} v${APP_VERSION}"
-OutFile "installer\Cybergrunge-Setup-v14.1.0.exe"
+OutFile "installer\Cybergrunge-Setup-v14.1.01.exe"
 InstallDir "$PROGRAMFILES64\Cybergrunge"
 InstallDirRegKey HKLM "Software\${APP_NAME}" "InstallDir"
 RequestExecutionLevel admin

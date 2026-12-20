@@ -10,6 +10,7 @@
 
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use image::{Rgba, RgbaImage};
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 // Módulos (v11): o código foi quebrado a partir do main.rs monolítico.
@@ -62,7 +63,7 @@ const MAX_UNDO: usize = 30;
 // "Atualizar agora" fecha o app e lança o cybergrunge-updater, que
 // baixa o código novo, recompila com cargo, troca o .exe (com
 // backup) e relança o app — sem cmd manual (v12).
-const APP_VERSION: crate::update::Version = (14, 1, 0);
+const APP_VERSION: crate::update::Version = (14, 1, 1);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Camadas,
@@ -726,10 +727,11 @@ impl PaintApp {
         // amostradas em (x + offset) e recortadas pela tela só na exibição
         // e no salvar — o conteúdo fora da tela continua guardado na camada
         // (é o que permite arrastar pra fora e voltar sem cortar).
+        // Performance: linhas em paralelo (rayon) + caminho rápido pra
+        // camada Normal opaca (cópia direta), que é o caso comum ao
+        // arrastar imagem com muitas camadas.
         let (w, h) = (self.canvas.width(), self.canvas.height());
         let mut out = RgbaImage::new(w, h);
-        // Fundo transparente (v12): começa transparente; senão, branco
-        // opaco (o comportamento de sempre).
         let base = if self.transparent_bg {
             Rgba([0, 0, 0, 0])
         } else {
@@ -738,59 +740,81 @@ impl PaintApp {
         for p in out.pixels_mut() {
             *p = base;
         }
+        let row_len = (w * 4) as usize;
         for (li, layer) in self.layers.iter().enumerate() {
             if !layer.visible || layer.opacity * layer.fill <= 0.0 {
                 continue;
             }
-            for (x, y, src) in layer.image.enumerate_pixels() {
-                if src[3] == 0 {
-                    continue;
-                }
-                let (cx, cy) = (x as i32 + layer.offset.0, y as i32 + layer.offset.1);
-                if cx < 0 || cy < 0 || cx as u32 >= w || cy as u32 >= h {
-                    continue;
-                }
-                let (cx, cy) = (cx as u32, cy as u32);
-                let dst = *out.get_pixel(cx, cy);
-                let d_a = dst[3] as f32 / 255.0;
-                let a = (src[3] as f32 / 255.0) * layer.opacity * layer.fill;
-                let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0];
-                let s = [src[0] as f32 / 255.0, src[1] as f32 / 255.0, src[2] as f32 / 255.0];
-                let mode = if li == self.active_layer {
-                    preview.unwrap_or(layer.blend)
-                } else {
-                    layer.blend
-                };
-                // Sem nada embaixo (transparente), o modo não tem com o
-                // que misturar: o resultado é a própria cor de origem.
-                let mut b = if d_a <= 0.0 {
-                    s
-                } else {
-                    blend_rgb(mode, d, s, cx, cy)
-                };
-                // Prévia ao vivo do diálogo de Ajustes (só na tela;
-                // salvar/copiar usam flatten() sem prévia)
-                if li == self.active_layer {
-                    if let Some((adj, params, ca, cb)) = self.adjust_live {
-                        if adj.is_live() {
+            let mode = if li == self.active_layer {
+                preview.unwrap_or(layer.blend)
+            } else {
+                layer.blend
+            };
+            let adjust_live = if li == self.active_layer {
+                self.adjust_live.filter(|(adj, _, _, _)| adj.is_live())
+            } else {
+                None
+            };
+            let alpha_mul = layer.opacity * layer.fill;
+            let (lw, lh) = (layer.image.width() as i32, layer.image.height() as i32);
+            let (ox, oy) = layer.offset;
+            let src_buf: &[u8] = layer.image.as_raw();
+            let fast_normal = mode == BlendMode::Normal && alpha_mul >= 0.999 && adjust_live.is_none();
+            out.as_mut()
+                .par_chunks_mut(row_len)
+                .enumerate()
+                .for_each(|(cy, row)| {
+                    let sy = cy as i32 - oy;
+                    if sy < 0 || sy >= lh {
+                        return;
+                    }
+                    let src_row = &src_buf[(sy as usize) * (lw as usize) * 4..(sy as usize + 1) * (lw as usize) * 4];
+                    let x_start = (-ox).max(0);
+                    let x_end = (lw + ox).min(w as i32);
+                    if x_end <= 0 || x_start >= w as i32 {
+                        return;
+                    }
+                    for cx in x_start.max(0)..x_end {
+                        let sx = cx - ox;
+                        if sx < 0 || sx >= lw {
+                            continue;
+                        }
+                        let si = (sx as usize) * 4;
+                        let src = [src_row[si], src_row[si + 1], src_row[si + 2], src_row[si + 3]];
+                        if src[3] == 0 {
+                            continue;
+                        }
+                        let di = (cx as usize) * 4;
+                        if fast_normal && src[3] == 255 {
+                            row[di..di + 4].copy_from_slice(&src);
+                            continue;
+                        }
+                        let dst = [row[di], row[di + 1], row[di + 2], row[di + 3]];
+                        let d_a = dst[3] as f32 / 255.0;
+                        let a = (src[3] as f32 / 255.0) * alpha_mul;
+                        let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0];
+                        let s = [src[0] as f32 / 255.0, src[1] as f32 / 255.0, src[2] as f32 / 255.0];
+                        let mut b = if d_a <= 0.0 {
+                            s
+                        } else {
+                            blend_rgb(mode, d, s, cx as u32, cy as u32)
+                        };
+                        if let Some((adj, params, ca, cb)) = adjust_live {
                             let caf = [ca.r() as f32 / 255.0, ca.g() as f32 / 255.0, ca.b() as f32 / 255.0];
                             let cbf = [cb.r() as f32 / 255.0, cb.g() as f32 / 255.0, cb.b() as f32 / 255.0];
                             b = Self::apply_adjustment_pixel(b, adj, params, caf, cbf);
                         }
+                        let out_a = a + d_a * (1.0 - a);
+                        if out_a > 0.0 {
+                            for i in 0..3 {
+                                row[di + i] = ((b[i] * a + d[i] * d_a * (1.0 - a)) / out_a * 255.0)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                            row[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
                     }
-                }
-                // Composição "over" com alfa de verdade (v12): com o
-                // fundo opaco (d_a = 1) isso é idêntico ao cálculo antigo.
-                let out_a = a + d_a * (1.0 - a);
-                let mut rgba = [0u8; 4];
-                if out_a > 0.0 {
-                    for i in 0..3 {
-                        rgba[i] = ((b[i] * a + d[i] * d_a * (1.0 - a)) / out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-                    }
-                    rgba[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-                out.put_pixel(cx, cy, Rgba(rgba));
-            }
+                });
         }
         out
     }
@@ -4816,16 +4840,30 @@ impl PaintApp {
         self.active_layer_bbox = {
             let idx = self.active_layer.min(self.layers.len().saturating_sub(1));
             self.layers.get(idx).and_then(|l| {
-                let (mut x0, mut y0) = (i32::MAX, i32::MAX);
-                let (mut x1, mut y1) = (i32::MIN, i32::MIN);
-                for (x, y, px) in l.image.enumerate_pixels() {
-                    if px[3] > 0 {
-                        x0 = x0.min(x as i32);
-                        y0 = y0.min(y as i32);
-                        x1 = x1.max(x as i32);
-                        y1 = y1.max(y as i32);
-                    }
-                }
+                let (lw, _) = (l.image.width() as usize, l.image.height());
+                let (x0, y0, x1, y1) = l
+                    .image
+                    .as_raw()
+                    .par_chunks(lw * 4)
+                    .enumerate()
+                    .map(|(y, row)| {
+                        let (mut x0, mut x1) = (i32::MAX, i32::MIN);
+                        for (x, px) in row.chunks_exact(4).enumerate() {
+                            if px[3] > 0 {
+                                x0 = x0.min(x as i32);
+                                x1 = x1.max(x as i32);
+                            }
+                        }
+                        if x1 == i32::MIN {
+                            (i32::MAX, i32::MAX, i32::MIN, i32::MIN)
+                        } else {
+                            (x0, y as i32, x1, y as i32)
+                        }
+                    })
+                    .reduce(
+                        || (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+                        |a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+                    );
                 if x1 == i32::MIN {
                     None
                 } else {
@@ -4833,7 +4871,12 @@ impl PaintApp {
                 }
             })
         };
-        self.rebuild_layer_thumbs(ctx, &flat);
+        // Durante arrasto, miniaturas esperam: só a tela atualiza
+        // (é o que mantém o mover responsivo com muitas camadas).
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if !dragging {
+            self.rebuild_layer_thumbs(ctx, &flat);
+        }
         self.texture_dirty = false;
     }
 
